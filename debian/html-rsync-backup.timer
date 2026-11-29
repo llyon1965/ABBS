@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly mirror of /usr/local/www/html to the external WD drive
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

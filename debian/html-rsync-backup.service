@@ -1,0 +1,19 @@
+[Unit]
+Description=Mirror /usr/local/www/html to the external WD drive
+RequiresMountsFor=/mnt/wd-drive
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/html-rsync-backup
+# The first copy is about 126 GB and takes hours: no time limit.
+TimeoutStartSec=infinity
+Nice=19
+IOSchedulingClass=idle
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=html-rsync-backup
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/mnt/wd-drive /run

@@ -1,0 +1,51 @@
+{
+  "name": "abbs-port",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "author": "Lance Lyon",
+  "description": "Browser port of the All American BBS (C128) - Node/TypeScript backend, xterm.js frontend",
+  "scripts": {
+    "dev": "tsx watch src/server.ts --dev-seed",
+    "qc-check": "tsx src/quadrant/selfcheck.ts",
+    "wr-check": "tsx src/wrestling/selfcheck.ts",
+    "nk-check": "tsx src/nukem/selfcheck.ts",
+    "hd-check": "tsx src/hardeningCheck.ts",
+    "wf-check": "tsx src/wordFilterCheck.ts",
+    "wf-scan": "tsx src/wordFilterScan.ts",
+    "rt-check": "tsx src/retentionCheck.ts",
+    "bk-check": "tsx src/backupCheck.ts",
+    "af-check": "tsx src/addFileCheck.ts",
+    "check-all": "npm run qc-check && npm run wr-check && npm run nk-check && npm run hd-check && npm run wf-check && npm run rt-check && npm run bk-check && npm run af-check && tsc --noEmit",
+    "backup": "node dist/backupRun.js",
+    "add-file": "node dist/addFileRun.js",
+    "account-erase": "tsx src/accountErase.ts",
+    "build": "tsc",
+    "start": "node dist/server.js"
+  },
+  "dependencies": {
+    "@xterm/addon-canvas": "0.7.0",
+    "@xterm/addon-fit": "0.10.0",
+    "@xterm/xterm": "5.5.0",
+    "bcryptjs": "^2.4.3",
+    "better-sqlite3": "^13.0.3",
+    "express": "^4.19.2",
+    "multer": "^2.0.2",
+    "obscenity": "^0.4.6",
+    "ws": "^8.17.0"
+  },
+  "devDependencies": {
+    "@types/bcryptjs": "^2.4.6",
+    "@types/better-sqlite3": "^7.6.11",
+    "@types/express": "^4.17.21",
+    "@types/multer": "^2.0.0",
+    "@types/node": "^20.14.10",
+    "@types/ws": "^8.5.10",
+    "tsx": "^4.16.2",
+    "typescript": "^5.5.4"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "better-sqlite3@13.0.3": true
+  }
+}

@@ -1,0 +1,10 @@
+[Unit]
+Description=All American BBS - nightly database backup
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,83 @@
+#!/bin/bash
+# html-rsync-backup - mirror /usr/local/www/html (the OS/2 collection) to the WD drive.
+#
+#   install:  sudo install -m 755 html-rsync-backup /usr/local/sbin/html-rsync-backup
+#   test:     sudo /usr/local/sbin/html-rsync-backup --dry-run
+#   run:      sudo /usr/local/sbin/html-rsync-backup        (or: systemctl start html-rsync-backup)
+#
+# Layout on the drive:
+#   /mnt/wd-drive/backups/html-mirror/current/   an exact, plain-file copy of html/
+#   /mnt/wd-drive/backups/html-mirror/deleted/DATE/   files that were deleted or replaced, kept 30 days
+#
+# Safe by design: it does nothing if the drive is not mounted, if the source looks empty or
+# missing (so a failed mount can never make --delete wipe the copy), or if there is not enough
+# free space; and a second copy of itself cannot start while one is running.
+# The drive is NTFS: no owners/permissions are stored (-rt only), symlinks are skipped, and
+# file names NTFS cannot hold (the characters  \ : * ? " < > |  or a trailing dot/space) fail
+# with an rsync error 23 - they appear in the log.
+
+set -u
+
+SRC=/usr/local/www/html/
+MOUNT=/mnt/wd-drive
+DEST_ROOT=$MOUNT/backups/html-mirror
+DEST=$DEST_ROOT/current
+DELETED=$DEST_ROOT/deleted
+KEEP_DAYS=30
+MIN_SOURCE_FILES=100
+SPARE_BYTES=$((20 * 1024 * 1024 * 1024))   # always keep 20 GiB free on the drive
+LOCK=/run/html-rsync-backup.lock
+
+DRY=()
+case "${1:-}" in
+  --dry-run) DRY=(-n); echo "DRY RUN: nothing will be copied or deleted." ;;
+  "") ;;
+  *) echo "usage: $0 [--dry-run]"; exit 2 ;;
+esac
+
+exec 9>"$LOCK"
+flock -n 9 || { echo "Another copy is already running; nothing done."; exit 0; }
+
+mountpoint -q "$MOUNT" || { echo "ERROR: $MOUNT is not mounted; nothing done."; exit 1; }
+[ -d "$SRC" ] || { echo "ERROR: $SRC is missing; nothing done."; exit 1; }
+
+found=$(find "$SRC" -type f -print 2>/dev/null | head -n "$MIN_SOURCE_FILES" | wc -l)
+if [ "$found" -lt "$MIN_SOURCE_FILES" ]; then
+  echo "ERROR: $SRC has fewer than $MIN_SOURCE_FILES files, so it looks wrong (a missing disk?); nothing done."
+  exit 1
+fi
+
+avail=$(df --output=avail -B1 "$MOUNT" | tail -n 1 | tr -d ' ')
+if [ -d "$DEST" ]; then
+  need=$SPARE_BYTES
+else
+  size=$(du -sb "$SRC" | cut -f1)
+  need=$((size + size / 20 + SPARE_BYTES))
+fi
+if [ "$avail" -lt "$need" ]; then
+  echo "ERROR: only $((avail / 1073741824)) GiB free on $MOUNT, need $((need / 1073741824)) GiB; nothing done."
+  exit 1
+fi
+
+mkdir -p "$DEST" "$DELETED" || { echo "ERROR: cannot create $DEST_ROOT"; exit 1; }
+TODAY=$(date +%F)
+
+echo "Mirroring $SRC to $DEST ..."
+rsync -rt --modify-window=2 --delete --delete-delay \
+      --backup --backup-dir="$DELETED/$TODAY" \
+      --partial-dir=.rsync-partial \
+      --info=stats1 "${DRY[@]}" "$SRC" "$DEST/"
+rc=$?
+# 24 = some files vanished while copying: harmless.
+if [ "$rc" -ne 0 ] && [ "$rc" -ne 24 ]; then
+  echo "ERROR: rsync finished with code $rc (23 = some files could not be copied; see the lines above)."
+  exit "$rc"
+fi
+
+if [ ${#DRY[@]} -eq 0 ]; then
+  # Forget deleted/replaced files older than KEEP_DAYS (only inside the "deleted" folder).
+  find "$DELETED" -mindepth 1 -maxdepth 1 -type d -mtime +"$KEEP_DAYS" -exec rm -rf {} + 2>/dev/null
+  find "$DELETED" -mindepth 1 -maxdepth 1 -type d -empty -delete 2>/dev/null
+fi
+echo "Done."
+exit 0

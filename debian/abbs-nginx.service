@@ -1,0 +1,49 @@
+[Unit]
+Description=All American BBS (browser port)
+After=network-online.target
+Wants=network-online.target
+# Stop retrying after 5 failures in 5 minutes (reset with: systemctl reset-failed abbs)
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=abbs
+Group=abbs
+WorkingDirectory=/usr/local/www/node-app
+EnvironmentFile=/etc/abbs.env
+# Node on this machine is /usr/local/bin/node (check with: which node)
+ExecStart=/usr/local/bin/node dist/server.js
+Restart=on-failure
+RestartSec=5
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=abbs
+
+# --- Sandboxing: the app can write only to its own data folder. If a line ever stops it
+# --- starting, comment out that ONE line, then: systemctl daemon-reload && systemctl restart abbs
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/usr/local/www/node-app/data
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

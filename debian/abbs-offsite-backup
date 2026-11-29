@@ -1,0 +1,130 @@
+#!/bin/bash
+# abbs-offsite-backup - copy ABBS backups and files to the external WD drive.
+#
+# Runs nightly from abbs-offsite-backup.timer (03:00, after the 02:30 database
+# backup). Writes to $DEST:
+#   db/      mirror of /var/backups/abbs (the nightly database copies, 14 kept)
+#   files/   abbs-files-YYYYMMDD-HHMMSS.tar.gz, one per night, $KEEP kept:
+#            /usr/local/www EXCEPT html/ (incl. node-app/data/uploads), /etc/abbs.env,
+#            the abbs* systemd units (+ their enable links), the nginx site
+#            config, ~YOUR_USER/abbs-admin (tools, manual, these backup files) and
+#            the installed abbs-admin / abbs-dbweb / abbs-offsite-backup.
+#            The LIVE database file is left out of the archive - copying it while
+#            the BBS runs isn't safe; db/ holds consistent copies instead.
+#
+# FIXED 25 Nov 2026 after /usr/local/www/html (the 126 GB OS/2 collection, backed up
+# separately by html-rsync-backup) was swept into the archive and filled the drive:
+#   * usr/local/www/html is excluded from the archive;
+#   * a free-space check runs before anything is written;
+#   * a failed or aborted run deletes its own .partial file;
+#   * an archive over $MAX_BYTES (default 1 GiB; the real one is ~25 MB) is
+#     discarded with an error instead of being kept.
+#
+# The drive is NTFS, which ignores Linux permissions: everything here, including
+# the copy of /etc/abbs.env, is readable by anyone who can reach the drive.
+#
+# Restore: see the RESTORE section in ~/abbs-admin/MANUAL.txt.
+set -euo pipefail
+
+MOUNT=${ABBS_BACKUP_MOUNT:-/mnt/wd-drive}
+DEST=${ABBS_BACKUP_DEST:-$MOUNT/backups/abbs}
+DB_BACKUPS=${ABBS_DB_BACKUPS:-/var/backups/abbs}
+KEEP=${ABBS_BACKUP_KEEP:-14}
+MAX_BYTES=${ABBS_BACKUP_MAX_BYTES:-1073741824}   # 1 GiB
+MIN_FREE_BYTES=1073741824                        # always want at least 1 GiB free
+
+log() { echo "$*"; }
+fail() { echo "OFFSITE BACKUP FAILED: $*" >&2; exit 1; }
+
+# Whatever happens, never leave a half-written archive behind.
+partial=""
+cleanup() { if [[ -n $partial ]]; then rm -f -- "$partial"; fi; return 0; }
+trap cleanup EXIT
+
+# The drive is mounted with "nofail": if it's missing, /mnt/wd-drive is just an
+# empty folder on the system disk. Never write there.
+mountpoint -q "$MOUNT" || fail "$MOUNT is not mounted (external drive missing?)"
+mkdir -p "$DEST/db" "$DEST/files"
+
+# Free space: at least 3x the newest normal-sized archive (ones over $MAX_BYTES are
+# ignored - they are the runaway ones), and never less than 1 GiB.
+newest_size=$(find "$DEST/files" -maxdepth 1 -name 'abbs-files-*.tar.gz' -size -"${MAX_BYTES}"c -printf '%T@ %s\n' 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2 || true)
+need=$(( ${newest_size:-0} * 3 ))
+if (( need < MIN_FREE_BYTES )); then need=$MIN_FREE_BYTES; fi
+avail=$(df --output=avail -B1 "$MOUNT" | tail -n 1 | tr -d ' ')
+if (( avail < need )); then
+  fail "only $((avail / 1048576)) MiB free on $MOUNT, need $((need / 1048576)) MiB; nothing written"
+fi
+
+# 1. Tidy leftovers from the database backup (it leaves *.partial-shm/-wal
+#    next to each finished copy). A leftover is removed as soon as its
+#    finished .sqlite exists (that backup is complete), or once it is over an
+#    hour old (a backup that died part-way). The 02:30 backup's leftovers are
+#    only ~30 min old at 03:00, so age alone would always leave one set behind.
+shopt -s nullglob
+for f in "$DB_BACKUPS"/*.sqlite.partial*; do
+  [[ -f $f ]] || continue
+  done_copy=${f%.partial*}
+  if [[ -e $done_copy ]] || [[ -n $(find "$f" -maxdepth 0 -mmin +60) ]]; then
+    rm -f -- "$f"
+    log "Removed leftover $(basename "$f")"
+  fi
+done
+shopt -u nullglob
+
+# 2. Mirror the database backups. NTFS keeps times to 100ns but not perms/owners.
+rsync -rt --delete --modify-window=2 \
+  --include='abbs-*.sqlite' --exclude='*' \
+  "$DB_BACKUPS/" "$DEST/db/"
+log "Database backups mirrored: $(ls "$DEST/db" | wc -l) file(s)"
+
+# 3. Archive the files (tar keeps owners, modes, symlinks). Paths are relative
+#    to /; globs that match nothing and missing paths are skipped with a note.
+ADMIN_DIR=${ABBS_ADMIN_DIR:-home/YOUR_USER/abbs-admin}   # set YOUR_USER, or export ABBS_ADMIN_DIR
+cd /
+shopt -s nullglob
+wanted=(
+  usr/local/www
+  etc/abbs.env
+  etc/systemd/system/abbs*
+  etc/systemd/system/*.wants/abbs*
+  etc/nginx/sites-available/webserver
+  etc/nginx/sites-enabled/webserver
+  "$ADMIN_DIR"
+  usr/local/bin/abbs-admin
+  usr/local/bin/abbs-dbweb
+  usr/local/sbin/abbs-offsite-backup
+)
+shopt -u nullglob
+paths=()
+for p in "${wanted[@]}"; do
+  if [[ -e $p || -L $p ]]; then paths+=("$p"); else log "Note: $p not found, skipped"; fi
+done
+[[ -e usr/local/www ]] || fail "/usr/local/www is missing"
+
+stamp=$(date +%Y%m%d-%H%M%S)
+out="$DEST/files/abbs-files-$stamp.tar.gz"
+rm -f "$DEST"/files/*.partial
+partial="$out.partial"
+tar -czf "$partial" \
+  --exclude='usr/local/www/html' \
+  --exclude='usr/local/www/node-app/data/abbs.sqlite' \
+  --exclude='usr/local/www/node-app/data/abbs.sqlite-*' \
+  "${paths[@]}"
+size=$(stat -c %s "$partial")
+if (( size > MAX_BYTES )); then
+  fail "the archive came to $((size / 1048576)) MiB, over the $((MAX_BYTES / 1048576)) MiB limit - something large is being swept in; archive discarded"
+fi
+tar -tzf "$partial" > /dev/null || fail "archive $partial is unreadable"
+mv "$partial" "$out"
+partial=""
+log "Files archived: $out ($(du -h "$out" | cut -f1))"
+
+# 4. Keep the newest $KEEP archives.
+mapfile -t old < <(ls -1 "$DEST"/files/abbs-files-*.tar.gz | sort | head -n -"$KEEP")
+if ((${#old[@]})); then
+  rm -f -- "${old[@]}"
+  log "Removed ${#old[@]} old archive(s); keeping the newest $KEEP."
+fi
+
+log "Free space on $MOUNT: $(df -h --output=avail "$MOUNT" | tail -1 | tr -d ' ')"
