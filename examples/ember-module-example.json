@@ -1,0 +1,41 @@
+{
+  "format": 1,
+  "module": "wayside",
+  "title": "The Wayside Pack",
+  "author": "Example Author",
+  "licence": "Public domain",
+  "events": [
+    {
+      "id": "pedlar",
+      "text": "A pedlar waves you over and sells you a lucky charm for a few coins.",
+      "minLevel": 1,
+      "maxLevel": 6,
+      "oncePerDay": true,
+      "effects": [
+        { "kind": "gold", "base": -6, "perLevel": -2 },
+        { "kind": "xp", "base": 4, "perLevel": 3 }
+      ]
+    },
+    {
+      "id": "campfire",
+      "text": "Strangers share a campfire with you and swap tall tales.",
+      "calling": "sage",
+      "effects": [ { "kind": "hp", "base": 4, "perLevel": 2 } ]
+    }
+  ],
+  "buildings": [
+    {
+      "id": "chapel",
+      "key": "C",
+      "name": "The Chapel",
+      "text": "A small stone chapel, quiet and warm. A candle burns by the door.",
+      "minLevel": 1,
+      "maxLevel": 12,
+      "choices": [
+        { "label": "Pray for strength", "text": "You kneel, and feel your wounds ease.", "effects": [ { "kind": "hp", "base": 8, "perLevel": 3 } ] },
+        { "label": "Leave an offering", "text": "You leave a few coins and feel lighter.", "effects": [ { "kind": "gold", "base": -5, "perLevel": -3 }, { "kind": "xp", "base": 5, "perLevel": 3 } ] },
+        { "label": "Just sit a while", "text": "You rest your feet and listen to the quiet.", "effects": [] }
+      ]
+    }
+  ]
+}

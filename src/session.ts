@@ -27,6 +27,8 @@ import { BASE_PATH } from "./config";
 import { createDownloadToken, createUploadToken } from "./fileTokens";
 import { GameIO } from "./games/engine";
 import { GAMES } from "./games/index";
+import { FullScreenEditor, EDITOR_LINE_LEN } from "./editor";
+import { orderThreads, quoteText, replySubject } from "./threads";
 import { frame, loginScreen, paint, ROLE, rule, stripSgr } from "./screen";
 import {
   findUserByHandle,
@@ -37,11 +39,15 @@ import {
   createUser,
   updatePassword,
   setColour,
+  setEditor,
   updateHandle,
   updateLastLogin,
   getUserById,
   getSysopUser,
   listBoardsForLevel,
+  countNewPostsByBoard,
+  countNewFilesByCatalog,
+  listLastCallers,
   listPostsForBoard,
   createPost,
   CREDITS_PER_POST,
@@ -90,6 +96,8 @@ type SessionMode =
   | "account_new_handle"
   | "boards_menu"
   | "board_view"
+  | "board_read"
+  | "board_quote_ask"
   | "board_post_subject"
   | "board_post_body"
   | "chat"
@@ -101,7 +109,8 @@ type SessionMode =
   | "catalog_view"
   | "catalog_post_description"
   | "games_menu"
-  | "game";
+  | "game"
+  | "editor";
 
 // Per-CONNECTION speed bump only (mirrors the original's 3-strikes
 // lockout, the TR variable). It is NOT the real defense - reconnecting
@@ -153,11 +162,19 @@ export class Session implements ChatParticipant {
   private failedAttempts = 0;
   private verboseMenu = true; // toggled by the "/" command
   private loggedOnAt?: Date; // set in completeLogin(); used by "T"
+  // Full-screen editor (1.1): the open editor and what its text is for.
+  private editor?: FullScreenEditor;
+  private editorKind: "post" | "mail" | "feedback" = "post";
+  private scanSince: string | null = null; // previous last_login_at, for new-scan and "(N new)"
 
   // Message Boards state
   private boardsList: Board[] = [];
   private currentBoard?: Board;
   private postsList: Post[] = [];
+  private postDepth = new Map<number, number>(); // post id -> 0 (topic) or 1 (reply), for the list indent
+  private readingPost?: Post; // the message just read, for the R / N / Q prompt
+  private replyTarget?: Post; // the message a reply is being started for (between R and the quote question)
+  private pendingParentId: number | null = null; // the post a reply in progress answers
   private pendingSubject = "";
   private postBodyLines: string[] = [];
 
@@ -256,6 +273,12 @@ export class Session implements ChatParticipant {
    *  (arrow keys, pasted terminal codes, etc.) are removed before any
    *  character is processed - see textSafety.ts. */
   handleInput(raw: string): void {
+    // The full-screen editor needs the arrow keys, so it gets the raw chunk. It does its own strict
+    // parsing (see editor.ts) and lets nothing but printable text through.
+    if (this.mode === "editor") {
+      this.handleEditorInput(raw);
+      return;
+    }
     this.refusalBellSent = false;
     for (const ch of stripEscapeSequences(raw)) {
       this.handleChar(ch);
@@ -310,6 +333,8 @@ export class Session implements ChatParticipant {
       case "confirm_register":
       case "boards_menu":
       case "board_view":
+      case "board_read":
+      case "board_quote_ask":
       case "mail_menu":
       case "catalogs_menu":
       case "catalog_view":
@@ -448,6 +473,12 @@ export class Session implements ChatParticipant {
       case "board_view":
         this.submitBoardView();
         return;
+      case "board_read":
+        this.submitBoardRead();
+        return;
+      case "board_quote_ask":
+        this.submitBoardQuoteAsk();
+        return;
       case "board_post_subject":
         this.submitBoardPostSubject();
         return;
@@ -485,6 +516,82 @@ export class Session implements ChatParticipant {
         this.currentGameIO?.submitLine(this.lineBuffer);
         this.resetBuffer();
         return;
+      case "editor":
+        return; // the editor takes raw input (see handleInput)
+    }
+  }
+
+  // ---- full-screen editor ----
+
+  private wantsFullScreenEditor(): boolean {
+    return this.user?.editor === 1;
+  }
+
+  private startEditor(
+    kind: "post" | "mail" | "feedback",
+    title: string,
+    to: string,
+    subject = "",
+    initial = ""
+  ): void {
+    this.editor = new FullScreenEditor({
+      initial,
+      title,
+      handle: this.handle,
+      level: `Level ${this.securityLevel}`,
+      to,
+      subject,
+      maxLines: LIMITS.BODY_LINES,
+      maxChars: LIMITS.BODY_CHARS,
+    });
+    this.editorKind = kind;
+    this.mode = "editor";
+    this.resetBuffer();
+    this.send(this.editor.start());
+  }
+
+  private handleEditorInput(raw: string): void {
+    const ed = this.editor;
+    if (!ed) {
+      this.mode = "menu";
+      this.showMainMenu();
+      return;
+    }
+    const { out, outcome } = ed.feed(raw);
+    if (out) this.send(out);
+
+    if (outcome === "abort") {
+      this.send(ed.finish());
+      this.editor = undefined;
+      if (this.editorKind === "post") {
+        this.pendingSubject = "";
+        this.pendingParentId = null;
+        this.mode = "board_view";
+        this.showBoardView();
+      } else if (this.editorKind === "mail") {
+        this.cancelMail();
+      } else {
+        this.cancelFeedback();
+      }
+      return;
+    }
+
+    if (outcome === "save") {
+      const body = ed.text();
+      if (this.editorKind === "post") {
+        // The same word check the line editor applies to each line as it is typed.
+        const lines = body.split("\n");
+        const bad = lines.findIndex((l) => containsBadWord(l));
+        if (bad >= 0) {
+          this.send(ed.refuse(bad, `Line ${bad + 1} has a word that is not allowed. Reword it, then press ^Z.`));
+          return;
+        }
+      }
+      this.send(ed.finish());
+      this.editor = undefined;
+      if (this.editorKind === "post") this.completeBoardPost(body);
+      else if (this.editorKind === "mail") this.completeMail(body);
+      else this.completeFeedback(body);
     }
   }
 
@@ -692,6 +799,7 @@ export class Session implements ChatParticipant {
     this.handle = user.handle;
     this.securityLevel = user.security_level;
     this.loggedOnAt = new Date(); // for "T - Time online"
+    this.scanSince = user.last_login_at; // read BEFORE updateLastLogin() below overwrites it
     registerSession(this);
     // Stamp last-login by user ID (survives handle changes). Applies to
     // the immediate login after registering too.
@@ -722,6 +830,9 @@ export class Session implements ChatParticipant {
     if (isFirstLoginToday) {
       this.showNews();
     }
+
+    this.showNewScan();
+    this.showLastCallers(5, false);
 
     this.mode = "menu";
     this.showMainMenu();
@@ -830,6 +941,54 @@ export class Session implements ChatParticipant {
     this.showMainMenu();
   }
 
+  /** New-scan, shown at login: what has been posted since the member's previous call
+   *  (their last_login_at, a plain date cut-off - there are no per-message read
+   *  pointers). Nothing is shown to a brand-new member, who has no earlier call.
+   *  Boards and catalogues are limited to what the member's level may read, and
+   *  their own posts and files are not counted. Unread private mail has its own
+   *  notice in completeLogin(). */
+  private showNewScan(): void {
+    const since = this.scanSince;
+    if (!since) return;
+    const uid = this.user!.id;
+    const boards = countNewPostsByBoard(this.securityLevel, uid, since);
+    const files = countNewFilesByCatalog(this.securityLevel, uid, since);
+    const list = (rows: Array<{ name: string; n: number }>) =>
+      rows.map((r) => `${sanitizeSingleLine(r.name)} ${r.n}`).join(", ");
+    const sum = (rows: Array<{ n: number }>) => rows.reduce((t, r) => t + r.n, 0);
+
+    this.send(`\r\n${this.head("NEW SCAN")}\r\n\r\n`);
+    this.send(paint(ROLE.dim, `  Since your last call, ${since.slice(0, 16)} UTC:`) + "\r\n");
+    if (boards.length === 0 && files.length === 0) {
+      this.send("  Nothing new on the boards or in the file catalogues.\r\n");
+      return;
+    }
+    if (boards.length > 0) {
+      this.send(`  Message boards:  ${paint(ROLE.key, String(sum(boards)))} new  (${list(boards)})\r\n`);
+    }
+    if (files.length > 0) {
+      this.send(`  New files:       ${paint(ROLE.key, String(sum(files)))}  (${list(files)})\r\n`);
+    }
+  }
+
+  /** "K - Last callers" (and a short list at login): the latest successful logins of
+   *  OTHER members, handle and UTC time only. Comes from login_attempts, so it holds
+   *  at most the last 30 days. */
+  private showLastCallers(limit: number, withMenu: boolean): void {
+    const callers = listLastCallers(limit, this.user!.id);
+    if (callers.length > 0 || withMenu) {
+      this.send(`\r\n${this.head("LAST CALLERS")}\r\n\r\n`);
+      if (callers.length === 0) {
+        this.send("  (no other callers in the last 30 days)\r\n");
+      }
+      for (const c of callers) {
+        const online = isOnline(c.handle) ? paint(ROLE.good, "  (online)") : "";
+        this.send(`  ${c.at.slice(0, 16)} UTC   ${sanitizeSingleLine(c.handle)}${online}\r\n`);
+      }
+    }
+    if (withMenu) this.showMainMenu();
+  }
+
   /** "L - List members": handle + last-on date + an "(online)" marker.
    *  Deliberately does NOT show real names or security levels - see the
    *  MemberSummary note in db.ts. Capped at MEMBER_LIST_LIMIT (the
@@ -932,6 +1091,11 @@ export class Session implements ChatParticipant {
       return;
     }
 
+    if (cmd.key === "K") {
+      this.showLastCallers(10, true);
+      return;
+    }
+
     if (cmd.key === "L") {
       this.showMemberList();
       return;
@@ -977,6 +1141,7 @@ export class Session implements ChatParticipant {
       `  P  Change password\r\n` +
       `  H  Change handle\r\n` +
       `  C  Colour: ${this.colourOn ? "ON" : "OFF"} (switch ${this.colourOn ? "off" : "on"})\r\n` +
+      `  E  Editor: ${this.wantsFullScreenEditor() ? "FULL SCREEN" : "LINE"} (switch to ${this.wantsFullScreenEditor() ? "line" : "full screen"})\r\n` +
       `  Q  Back to main menu\r\n\r\n` +
       `Account> `
     );
@@ -1004,6 +1169,16 @@ export class Session implements ChatParticipant {
         this.send(`Colour is now ${this.colourOn ? paint(ROLE.good, "ON") : "OFF"}.\r\n`);
         this.showAccountMenu();
         return;
+      case "E": {
+        const on = !this.wantsFullScreenEditor();
+        setEditor(this.user!.id, on);
+        this.user = { ...this.user!, editor: on ? 1 : 0 };
+        this.send(
+          `Messages are now written with the ${on ? paint(ROLE.good, "FULL SCREEN") : "LINE"} editor.\r\n`
+        );
+        this.showAccountMenu();
+        return;
+      }
       case "Q":
         this.mode = "menu";
         this.showMainMenu();
@@ -1102,8 +1277,15 @@ export class Session implements ChatParticipant {
     if (this.boardsList.length === 0) {
       this.send("(no boards available to you yet)\r\n");
     } else {
+      const fresh = new Map<number, number>();
+      if (this.scanSince) {
+        for (const r of countNewPostsByBoard(this.securityLevel, this.user!.id, this.scanSince)) {
+          fresh.set(r.board_id, r.n);
+        }
+      }
       this.boardsList.forEach((b, i) => {
-        this.send(`  ${i + 1}) ${b.name}\r\n`);
+        const n = fresh.get(b.id);
+        this.send(`  ${i + 1}) ${b.name}${n ? paint(ROLE.notice, `  (${n} new)`) : ""}\r\n`);
       });
     }
     this.promptPlain("\r\nEnter a board number, or Q to return to the main menu: ");
@@ -1133,7 +1315,9 @@ export class Session implements ChatParticipant {
 
   private showBoardView(): void {
     const board = this.currentBoard!;
-    this.postsList = listPostsForBoard(board.id);
+    const ordered = orderThreads(listPostsForBoard(board.id));
+    this.postsList = ordered.map((o) => o.post);
+    this.postDepth = new Map(ordered.map((o) => [o.post.id, o.depth] as [number, number]));
 
     this.send(`\r\n${this.head(sanitizeSingleLine(board.name))}\r\n`);
     if (this.postsList.length === 0) {
@@ -1141,9 +1325,12 @@ export class Session implements ChatParticipant {
     } else {
       this.postsList.forEach((p, i) => {
         const date = p.created_at.slice(0, 10);
+        const isNew =
+          this.scanSince !== null && p.created_at > this.scanSince && p.author_id !== this.user!.id;
         this.send(
-          `  ${i + 1}) ${sanitizeForDisplay(p.subject)}  ` +
-          `(${sanitizeForDisplay(p.author_handle)}, ${date})\r\n`
+          `  ${i + 1}) ${"  ".repeat(this.postDepth.get(p.id) ?? 0)}${sanitizeForDisplay(p.subject)}  ` +
+          `(${sanitizeForDisplay(p.author_handle)}, ${date})` +
+          `${isNew ? paint(ROLE.notice, "  [new]") : ""}\r\n`
         );
       });
     }
@@ -1193,6 +1380,7 @@ export class Session implements ChatParticipant {
         this.showBoardView();
         return;
       }
+      this.pendingParentId = null; // a new topic, not a reply
       this.mode = "board_post_subject";
       this.promptPlain("Subject: ");
       return;
@@ -1209,13 +1397,115 @@ export class Session implements ChatParticipant {
     // way out (defense in depth - see textSafety.ts). This also converts
     // the body's "\n" line breaks to "\r\n" so multi-line messages line
     // up at the left edge instead of stair-stepping.
-    const post = this.postsList[index - 1];
+    this.showPost(this.postsList[index - 1]);
+  }
+
+  /** Shows one message, then the R / N / Q prompt. */
+  private showPost(post: Post): void {
+    const parent = post.parent_id ? this.postsList.find((p) => p.id === post.parent_id) : undefined;
+    const inReplyTo = parent
+      ? `In reply to: ${sanitizeForDisplay(parent.author_handle)}, "${sanitizeForDisplay(parent.subject)}"\r\n`
+      : "";
     this.send(
       `\r\n--- ${sanitizeForDisplay(post.subject)} ---\r\n` +
-      `From: ${sanitizeForDisplay(post.author_handle)}   Date: ${post.created_at.slice(0, 10)}\r\n\r\n` +
-      `${sanitizeForDisplay(post.body)}\r\n`
+      `From: ${sanitizeForDisplay(post.author_handle)}   Date: ${post.created_at.slice(0, 10)}\r\n` +
+      inReplyTo +
+      `\r\n${sanitizeForDisplay(post.body)}\r\n`
     );
-    this.showBoardView();
+    this.readingPost = post;
+    this.mode = "board_read";
+    this.promptRead();
+  }
+
+  private promptRead(): void {
+    this.promptPlain("\r\n  R  Reply    N  Next message in this topic    Q  Back to the list\r\n\r\nRead> ");
+  }
+
+  private submitBoardRead(): void {
+    const key = this.lineBuffer.trim().toUpperCase();
+    const post = this.readingPost;
+    const board = this.currentBoard;
+    if (!post || !board || key === "Q" || key === "QUIT" || key === "") {
+      this.mode = "board_view";
+      this.showBoardView();
+      return;
+    }
+
+    if (key === "N") {
+      const at = this.postsList.findIndex((p) => p.id === post.id);
+      const next = this.postsList.slice(at + 1).find((p) => p.thread_id === post.thread_id);
+      if (!next) {
+        this.send("\r\n(that is the last message in this topic)\r\n");
+        this.promptRead();
+        return;
+      }
+      this.showPost(next);
+      return;
+    }
+
+    if (key === "R") {
+      if (this.securityLevel < board.post_level) {
+        this.send(
+          `\r\nSorry, replying here requires security level ${board.post_level}. ` +
+          `You are level ${this.securityLevel}.\r\n`
+        );
+        this.promptRead();
+        return;
+      }
+      const limit = checkRate("post", this.user!.id, this.securityLevel);
+      if (!limit.ok) {
+        this.send(`\r\n${limit.message}\r\n`);
+        this.promptRead();
+        return;
+      }
+      this.replyTarget = post;
+      this.mode = "board_quote_ask";
+      this.promptPlain("\r\nQuote the original message? (Y/N) [N]: ");
+      return;
+    }
+
+    this.send("Invalid selection.\r\n");
+    this.promptRead();
+  }
+
+  private submitBoardQuoteAsk(): void {
+    const post = this.replyTarget;
+    this.replyTarget = undefined;
+    if (!post || !this.currentBoard) {
+      this.mode = "board_view";
+      this.showBoardView();
+      return;
+    }
+    this.beginReply(post, this.lineBuffer.trim().toUpperCase().startsWith("Y"));
+  }
+
+  /** Starts a reply to `post`, with the original quoted if asked. The subject is locked to "Re: ...".
+   *  A quoted line holding a word the filter refuses is replaced, so a reply is never blocked (or the
+   *  word re-posted) by what it quotes. */
+  private beginReply(post: Post, quote: boolean): void {
+    const board = this.currentBoard!;
+    this.pendingParentId = post.id;
+    this.pendingSubject = replySubject(sanitizeSingleLine(post.subject), LIMITS.LINE_SUBJECT);
+    this.bodyFullNoticeShown = false;
+    const quoted = quote
+      ? quoteText(post.author_handle, post.created_at.slice(0, 10), post.body, EDITOR_LINE_LEN).map((l) =>
+          containsBadWord(l) ? "> [removed]" : l
+        )
+      : [];
+    this.postBodyLines = quoted;
+
+    if (this.wantsFullScreenEditor()) {
+      this.postBodyLines = [];
+      this.startEditor("post", "REPLY", board.name, this.pendingSubject, quoted.join("\n"));
+      return;
+    }
+    this.mode = "board_post_body";
+    this.send(`\r\nSubject: ${sanitizeForDisplay(this.pendingSubject)}\r\n`);
+    if (quoted.length > 0) {
+      this.send(`\r\n${quoted.map((l) => sanitizeSingleLine(l)).join("\r\n")}\r\n`);
+    }
+    this.send("\r\nEnter your reply. Type a single '.' on its own line to finish.\r\n");
+    this.resetBuffer();
   }
 
   private submitBoardPostSubject(): void {
@@ -1233,6 +1523,10 @@ export class Session implements ChatParticipant {
     this.pendingSubject = subject;
     this.postBodyLines = [];
     this.bodyFullNoticeShown = false;
+    if (this.wantsFullScreenEditor()) {
+      this.startEditor("post", "NEW MESSAGE", this.currentBoard!.name, subject);
+      return;
+    }
     this.mode = "board_post_body";
     this.send("\r\nEnter your message. Type a single '.' on its own line to finish.\r\n");
     this.resetBuffer();
@@ -1240,30 +1534,7 @@ export class Session implements ChatParticipant {
 
   private submitBoardPostBody(): void {
     if (this.lineBuffer.trim() === ".") {
-      const board = this.currentBoard!;
-      const body = this.postBodyLines.join("\n");
-      // Checked again at the moment of posting (not only when they started
-      // typing), so a message composed in two tabs cannot slip past the limit.
-      const limit = checkRate("post", this.user!.id, this.securityLevel);
-      if (!limit.ok) {
-        this.send(`\r\n${limit.message}\r\nYour message was not posted.\r\n`);
-        this.pendingSubject = "";
-        this.postBodyLines = [];
-        this.mode = "board_view";
-        this.showBoardView();
-        return;
-      }
-      createPost(board.id, this.user!.id, this.pendingSubject, body);
-
-      // Refresh the cached user record so the new credit total shows up
-      // immediately (e.g. next time "Your status" is viewed).
-      this.user = getUserById(this.user!.id);
-
-      this.send(`\r\nMessage posted! (+${CREDITS_PER_POST} credit)\r\n`);
-      this.pendingSubject = "";
-      this.postBodyLines = [];
-      this.mode = "board_view";
-      this.showBoardView();
+      this.completeBoardPost(this.postBodyLines.join("\n"));
       return;
     }
 
@@ -1276,6 +1547,35 @@ export class Session implements ChatParticipant {
     }
     this.addBodyLine(this.postBodyLines, this.lineBuffer);
     this.resetBuffer();
+  }
+
+  /** Posts a finished message (from the line editor or the full-screen editor). */
+  private completeBoardPost(body: string): void {
+    const board = this.currentBoard!;
+    // Checked again at the moment of posting (not only when they started
+    // typing), so a message composed in two tabs cannot slip past the limit.
+    const limit = checkRate("post", this.user!.id, this.securityLevel);
+    if (!limit.ok) {
+      this.send(`\r\n${limit.message}\r\nYour message was not posted.\r\n`);
+      this.pendingSubject = "";
+      this.pendingParentId = null;
+      this.postBodyLines = [];
+      this.mode = "board_view";
+      this.showBoardView();
+      return;
+    }
+    createPost(board.id, this.user!.id, this.pendingSubject, body, this.pendingParentId);
+    this.pendingParentId = null;
+
+    // Refresh the cached user record so the new credit total shows up
+    // immediately (e.g. next time "Your status" is viewed).
+    this.user = getUserById(this.user!.id);
+
+    this.send(`\r\nMessage posted! (+${CREDITS_PER_POST} credit)\r\n`);
+    this.pendingSubject = "";
+    this.postBodyLines = [];
+    this.mode = "board_view";
+    this.showBoardView();
   }
 
   // ---- downloads ("D") ----
@@ -1625,6 +1925,10 @@ export class Session implements ChatParticipant {
     this.pendingRecipientHandle = recipient.handle;
     this.mailBodyLines = [];
     this.bodyFullNoticeShown = false;
+    if (this.wantsFullScreenEditor()) {
+      this.startEditor("mail", "PRIVATE MESSAGE", recipient.handle);
+      return;
+    }
     this.mode = "mail_compose_body";
     this.send(
       `\r\nEnter your message to ${recipient.handle}. ` +
@@ -1635,29 +1939,34 @@ export class Session implements ChatParticipant {
 
   private submitMailComposeBody(): void {
     if (this.lineBuffer.trim() === ".") {
-      const body = this.mailBodyLines.join("\n");
-      const limit = checkRate("message", this.user!.id, this.securityLevel, this.pendingRecipientId);
-      if (!limit.ok) {
-        this.send(`\r\n${limit.message}\r\nYour message was not sent.\r\n`);
-        this.pendingRecipientId = 0;
-        this.pendingRecipientHandle = "";
-        this.mailBodyLines = [];
-        this.mode = "mail_menu";
-        this.showMailMenu();
-        return;
-      }
-      sendPrivateMessage(this.user!.id, this.pendingRecipientId, body);
-      this.send(`\r\nMessage sent to ${this.pendingRecipientHandle}!\r\n`);
-      this.pendingRecipientId = 0;
-      this.pendingRecipientHandle = "";
-      this.mailBodyLines = [];
-      this.mode = "mail_menu";
-      this.showMailMenu();
+      this.completeMail(this.mailBodyLines.join("\n"));
       return;
     }
 
     this.addBodyLine(this.mailBodyLines, this.lineBuffer);
     this.resetBuffer();
+  }
+
+  /** Sends a finished private message (from either editor). */
+  private completeMail(body: string): void {
+    const limit = checkRate("message", this.user!.id, this.securityLevel, this.pendingRecipientId);
+    if (!limit.ok) {
+      this.send(`\r\n${limit.message}\r\nYour message was not sent.\r\n`);
+      this.cancelMail();
+      return;
+    }
+    sendPrivateMessage(this.user!.id, this.pendingRecipientId, body);
+    this.send(`\r\nMessage sent to ${this.pendingRecipientHandle}!\r\n`);
+    this.cancelMail();
+  }
+
+  /** Forgets a private message in progress and returns to the mail menu. */
+  private cancelMail(): void {
+    this.pendingRecipientId = 0;
+    this.pendingRecipientHandle = "";
+    this.mailBodyLines = [];
+    this.mode = "mail_menu";
+    this.showMailMenu();
   }
 
   // ---- feedback to sysop ----
@@ -1681,6 +1990,10 @@ export class Session implements ChatParticipant {
     this.pendingRecipientHandle = sysop.handle;
     this.mailBodyLines = [];
     this.bodyFullNoticeShown = false;
+    if (this.wantsFullScreenEditor()) {
+      this.startEditor("feedback", "FEEDBACK", sysop.handle);
+      return;
+    }
     this.mode = "feedback_body";
     this.send(
       `\r\nEnter your feedback for ${sysop.handle}. ` +
@@ -1691,29 +2004,34 @@ export class Session implements ChatParticipant {
 
   private submitFeedbackBody(): void {
     if (this.lineBuffer.trim() === ".") {
-      const body = this.mailBodyLines.join("\n");
-      const limit = checkRate("message", this.user!.id, this.securityLevel, this.pendingRecipientId);
-      if (!limit.ok) {
-        this.send(`\r\n${limit.message}\r\nYour feedback was not sent.\r\n`);
-        this.pendingRecipientId = 0;
-        this.pendingRecipientHandle = "";
-        this.mailBodyLines = [];
-        this.mode = "menu";
-        this.showMainMenu();
-        return;
-      }
-      sendPrivateMessage(this.user!.id, this.pendingRecipientId, body);
-      this.send(`\r\nFeedback sent to ${this.pendingRecipientHandle}. Thank you!\r\n`);
-      this.pendingRecipientId = 0;
-      this.pendingRecipientHandle = "";
-      this.mailBodyLines = [];
-      this.mode = "menu";
-      this.showMainMenu();
+      this.completeFeedback(this.mailBodyLines.join("\n"));
       return;
     }
 
     this.addBodyLine(this.mailBodyLines, this.lineBuffer);
     this.resetBuffer();
+  }
+
+  /** Sends finished feedback to the sysop (from either editor). */
+  private completeFeedback(body: string): void {
+    const limit = checkRate("message", this.user!.id, this.securityLevel, this.pendingRecipientId);
+    if (!limit.ok) {
+      this.send(`\r\n${limit.message}\r\nYour feedback was not sent.\r\n`);
+      this.cancelFeedback();
+      return;
+    }
+    sendPrivateMessage(this.user!.id, this.pendingRecipientId, body);
+    this.send(`\r\nFeedback sent to ${this.pendingRecipientHandle}. Thank you!\r\n`);
+    this.cancelFeedback();
+  }
+
+  /** Forgets feedback in progress and returns to the main menu. */
+  private cancelFeedback(): void {
+    this.pendingRecipientId = 0;
+    this.pendingRecipientHandle = "";
+    this.mailBodyLines = [];
+    this.mode = "menu";
+    this.showMainMenu();
   }
 
   // ---- chat ----

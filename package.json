@@ -1,6 +1,6 @@
 {
   "name": "abbs-port",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "private": true,
   "license": "MIT",
   "author": "Lance Lyon",
@@ -20,6 +20,7 @@
     "backup": "node dist/backupRun.js",
     "add-file": "node dist/addFileRun.js",
     "account-erase": "tsx src/accountErase.ts",
+    "ember-modules": "tsx src/ember/modulesRun.ts",
     "build": "tsc",
     "start": "node dist/server.js"
   },

@@ -547,6 +547,688 @@ const MIN = 60 * SEC;
   check("a gauge line without colour is plain text: label, ten block cells, then the real numbers", /^Hull: [█░]{10} 60\/100$/.test(meterPlain));
 }
 
+// -------------------------------------------------------------- new-scan and last callers (1.1)
+{
+  const root = path.join(__dirname, "..", "src");
+  const dbSrc = fs.readFileSync(path.join(root, "db.ts"), "utf8");
+  const sessionSrc = fs.readFileSync(path.join(root, "session.ts"), "utf8");
+  const fn = (name: string) => {
+    const start = dbSrc.indexOf(`export function ${name}`);
+    return start < 0 ? "" : dbSrc.slice(start, dbSrc.indexOf("\n}\n", start));
+  };
+  const posts = fn("countNewPostsByBoard");
+  const files = fn("countNewFilesByCatalog");
+  const callers = fn("listLastCallers");
+  check("new-scan queries only count boards and catalogues the member's level may read, and never their own posts or files",
+    /read_level <= \?/.test(posts) && /author_id != \?/.test(posts) && /read_level <= \?/.test(files) && /uploader_id != \?/.test(files));
+  check("last callers: successful logins only, never selects the ip column, hides erased accounts and the caller's own entry",
+    callers.includes("success = 1") && !/\bla\.ip\b|\bip\b/.test(callers.replace(/login_attempts/g, "")) && callers.includes("deleted") && callers.includes("u.id != ?"));
+  check("session.ts: the previous last_login_at is kept for the scan before updateLastLogin() overwrites it, and a first-ever login shows no scan",
+    sessionSrc.indexOf("this.scanSince = user.last_login_at") > 0 &&
+      sessionSrc.indexOf("this.scanSince = user.last_login_at") < sessionSrc.indexOf("updateLastLogin(user.id);") &&
+      /const since = this\.scanSince;\s*if \(!since\) return;/.test(sessionSrc));
+  check("the main menu has K - Last callers (level 1), and the scan, the caller list and the board counts are all wired in",
+    MAIN_MENU_COMMANDS.some((c) => c.key === "K" && c.minLevel === 1 && c.implemented) &&
+      sessionSrc.includes("this.showNewScan();") && sessionSrc.includes('cmd.key === "K"') && sessionSrc.includes("(${n} new)"));
+}
+
+// -------------------------------------------------------------- full-screen editor (1.1)
+{
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const ed = require("./editor") as typeof import("./editor");
+  const ESCC = String.fromCharCode(27);
+  const root = path.join(__dirname, "..", "src");
+  const mk = (initial = "", maxLines = 100, maxChars = 8000) =>
+    new ed.FullScreenEditor({ initial, title: "T", handle: "H", level: "Level 1", to: "X", subject: "S", maxLines, maxChars });
+  const type = (e: InstanceType<typeof ed.FullScreenEditor>, s: string) => e.feed(s);
+  const cmds = (s: string) => ed.parseEditorInput(s).map((k) => (k.kind === "cmd" ? k.cmd : k.ch)).join(",");
+
+  check("editor keys: arrows, Home, End, PgUp, PgDn, Delete, Insert and F1 are recognised in both usual forms",
+    cmds(`${ESCC}[A${ESCC}[B${ESCC}[C${ESCC}[D`) === "up,down,right,left" &&
+      cmds(`${ESCC}[H${ESCC}[F${ESCC}[1~${ESCC}[4~${ESCC}OH${ESCC}OF`) === "home,end,home,end,home,end" &&
+      cmds(`${ESCC}[5~${ESCC}[6~${ESCC}[3~${ESCC}[2~${ESCC}OP`) === "pgup,pgdn,del,toggle,help" &&
+      cmds(`${ESCC}[1;5C${ESCC}[1;5D`) === "wright,wleft");
+  check("editor keys: control keys map to the commands in the help screen; ^Z saves; CRLF is one Enter",
+    cmds("\x1a") === "save" && cmds("\x19") === "delline" && cmds("\x02") === "centre" && cmds("\x0b") === "toggle" &&
+      cmds("\r\n") === "enter" && cmds("a\r") === "a,enter" && cmds("\x7f") === "bs");
+  check("editor keys: ^W, ^T, ^N, ^R, ^V (kept by the browser) and every unknown control key do nothing",
+    cmds("\x17\x14\x0e\x12\x16\x00\x01\x1c").replace(/wleft/g, "") === "");
+  check("editor input: escape codes, window titles and control characters can never become typed text",
+    cmds(`a${ESCC}[2Jb${ESCC}]0;evil\u0007c${ESCC}[?25hd\u0000e${ESCC}xf`) === "a,b,c,d,e,f" && cmds("\u{1F600}x y‮z") === "x,y,z");
+  {
+    const e = mk();
+    type(e, `hel${ESCC}[2J\u0007lo ${ESCC}]0;x\u0007wor\u0000ld`);
+    check("editor text: typed and pasted input keeps only the printable characters", e.text() === "hello world");
+  }
+  {
+    const e = mk();
+    type(e, "one\rtwo\rthree");
+    type(e, `${ESCC}[A${ESCC}[A`); // up twice, to line 1
+    type(e, "\x19"); // delete line
+    const t1 = e.text();
+    type(e, `${ESCC}[B${ESCC}[H\x7f`); // down, home, backspace: joins with the line above
+    check("editor text: Enter splits, ^Y deletes a line, Backspace at the start of a line joins it to the one above",
+      t1 === "two\nthree" && e.text() === "twothree");
+  }
+  {
+    const words = Array.from({ length: 60 }, (_, i) => `word${i}`).join(" ");
+    const e = mk();
+    type(e, words);
+    const lines = e.text().split("\n");
+    check("editor wrap: typing a long paragraph wraps at word breaks, every line fits 78 columns and no word is lost",
+      lines.length > 1 && lines.every((l) => l.length <= ed.EDITOR_LINE_LEN) && lines.join(" ") === words);
+    const longWord = mk();
+    type(longWord, "x".repeat(200));
+    check("editor wrap: one 200-character word is cut at 78 columns without losing anything",
+      longWord.text().split("\n").every((l) => l.length <= 78) && longWord.text().replace(/\n/g, "") === "x".repeat(200));
+  }
+  {
+    const e = mk("", 3, 8000);
+    type(e, "a\rb\rc\rd\re");
+    check("editor limits: no more lines than the limit (3) can be made", e.text().split("\n").length <= 3);
+    const f = mk("", 100, 20);
+    type(f, "abcdefghijklmnopqrstuvwxyz0123456789");
+    check("editor limits: the character limit (20, counting a line break after each line) is never exceeded", f.text().length + 1 <= 20);
+  }
+  {
+    const e = mk("line one\nline two\n\n\n");
+    check("editor text: starting text is kept, trailing blank lines and spaces are removed on save", e.text() === "line one\nline two");
+    const q = mk(`quoted ${ESCC}[31mred${ESCC}[0m text\u0007`);
+    check("editor text: escape characters in the starting text (a quoted message) are removed", q.text() === "quoted [31mred[0m text");
+  }
+  {
+    const e = mk("a");
+    const r1 = e.feed("\x1b\x1b");
+    const r2 = e.feed("n");
+    const r3 = e.feed("\x1b");
+    const r4 = e.feed("\x1b");
+    const r5 = e.feed("y");
+    const s = mk("a").feed("\x1a");
+    check("editor outcomes: ESC ESC asks first, N goes back to editing, Y aborts, ^Z saves",
+      r1.outcome === undefined && r1.out.includes("Abort") && r2.outcome === undefined && r3.outcome === undefined && r4.outcome === undefined && r5.outcome === "abort" && s.outcome === "save");
+  }
+  {
+    // Everything the editor writes: only cursor positioning, clear screen, clear to end of line and colour.
+    const e = mk("hello");
+    const outs = [e.start(), e.feed("x").out, e.feed(`${ESCC}[A\r\r\r`).out, e.feed("\x0f").out, e.feed("k").out, e.feed("\x0c").out, e.finish(), e.refuse(0, "Line 1 is not allowed")].join("");
+    const allowed = new RegExp(`${ESCC}\\[(\\d+;\\d+H|2J|K|[0-9;]*m)`, "g");
+    check("editor output: the only escape codes written are cursor positioning, clear screen, clear to end of line and colour",
+      !outs.replace(allowed, "").includes(ESCC));
+  }
+  {
+    const e = mk();
+    for (let i = 0; i < 60; i++) type(e, `line ${i}\r`);
+    type(e, `${ESCC}[5~${ESCC}[5~${ESCC}[5~${ESCC}[5~`);
+    const c1 = e.cursor();
+    type(e, `${ESCC}[6~${ESCC}[6~${ESCC}[6~${ESCC}[6~${ESCC}[6~`);
+    const c2 = e.cursor();
+    check("editor cursor: paging and long messages keep the cursor inside the text",
+      c1.row >= 0 && c1.row < c1.lines && c2.row === c2.lines - 1 && c2.col >= 0);
+  }
+  {
+    const edSrc = fs.readFileSync(path.join(root, "editor.ts"), "utf8");
+    const sessionSrc = fs.readFileSync(path.join(root, "session.ts"), "utf8");
+    const dbSrc = fs.readFileSync(path.join(root, "db.ts"), "utf8");
+    check("editor.ts writes no raw colour code of its own (colour comes only from screen.ts)", !/\\u001[bB]|\\x1[bB]|\\033|\[3\d?m/.test(edSrc) && edSrc.includes('from "./screen"'));
+    check("session.ts: the editor gets the raw chunk before stripEscapeSequences, and is used for board posts, private messages and feedback",
+      sessionSrc.indexOf('this.mode === "editor"') > 0 && sessionSrc.indexOf('this.mode === "editor"') < sessionSrc.indexOf("stripEscapeSequences(raw)") &&
+        sessionSrc.includes('this.startEditor("post"') && sessionSrc.includes('this.startEditor("mail"') && sessionSrc.includes('this.startEditor("feedback"'));
+    check("session.ts: a message from the editor gets the same word check, rate limit and credit as the line editor (shared complete* functions)",
+      sessionSrc.includes("this.completeBoardPost(body)") && sessionSrc.includes("this.completeMail(body)") && sessionSrc.includes("this.completeFeedback(body)") &&
+        sessionSrc.includes("containsBadWord(l)") && sessionSrc.includes("this.completeBoardPost(this.postBodyLines.join"));
+    check("db.ts: migration 6 adds users.editor (default 0 = line editor) and setEditor() exists; the account menu offers E",
+      dbSrc.includes("ADD COLUMN editor INTEGER NOT NULL DEFAULT 0") && dbSrc.includes("export function setEditor") && sessionSrc.includes("setEditor(this.user!.id, on)") && sessionSrc.includes("E  Editor:"));
+  }
+}
+
+// -------------------------------------------------------------- message threading (1.1)
+{
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const th = require("./threads") as typeof import("./threads");
+  const root = path.join(__dirname, "..", "src");
+  const P = (id: number, thread_id: number) => ({ id, thread_id });
+  const flat = (posts: Array<{ id: number; thread_id: number }>) => th.orderThreads(posts).map((o) => `${o.post.id}:${o.depth}`).join(" ");
+
+  check("threads: posts that are all their own topic stay in the order they were made (existing boards look unchanged)",
+    flat([P(1, 1), P(2, 2), P(3, 3)]) === "1:0 2:0 3:0");
+  check("threads: a reply sits under its topic, indented one level, and the topic with the newest activity moves to the end",
+    flat([P(1, 1), P(2, 2), P(3, 1), P(4, 4)]) === "2:0 1:0 3:1 4:0" &&
+      flat([P(1, 1), P(2, 2), P(3, 1), P(4, 4), P(5, 2)]) === "1:0 3:1 4:0 2:0 5:1");
+  check("threads: a reply to a reply stays at the single reply level, in the order made",
+    flat([P(1, 1), P(2, 1), P(3, 1)]) === "1:0 2:1 3:1");
+  check("threads: a topic whose first post was erased still groups its replies; the order of the input does not matter",
+    flat([P(7, 3), P(9, 3), P(5, 5)]) === "5:0 7:1 9:1" && flat([P(3, 1), P(1, 1), P(2, 2)]) === "2:0 1:0 3:1");
+  check("threads: an empty board gives an empty list, and every post appears exactly once",
+    th.orderThreads([]).length === 0 && th.orderThreads([P(1, 1), P(2, 1), P(3, 3), P(4, 3), P(5, 1)]).length === 5);
+  check("reply subject: 'Re: ' plus the original, never 'Re: Re:', cut to the limit",
+    th.replySubject("Hello", 80) === "Re: Hello" && th.replySubject("Re: Hello", 80) === "Re: Hello" && th.replySubject("RE:  re: Hello", 80) === "Re: Hello" &&
+      th.replySubject("x".repeat(200), 80).length === 80 && th.replySubject("", 80) === "Re: ");
+  {
+    const q = th.quoteText("SYSOP", "2026-11-20", "Welcome.\nPlease read the rules.\n\n> earlier words\n", 78);
+    check("quoting: a header, every line starting '> ', a blank line kept as '>', already-quoted text nested, and a blank line to type under",
+      q[0] === "On 2026-11-20, SYSOP wrote:" && q[1] === "> Welcome." && q[2] === "> Please read the rules." && q[3] === ">" && q[4] === "> > earlier words" &&
+        q[5] === "" && q.length === 6);
+    const long = th.quoteText("A", "2026-01-01", Array.from({ length: 40 }, (_, i) => `line ${i}`).join("\n"), 78);
+    check("quoting: at most 20 quoted lines, then '> [...]'", long.length === 1 + th.QUOTE_MAX_LINES + 1 + 1 && long[long.length - 2] === "> [...]");
+    const wide = th.quoteText("A", "2026-01-01", "word ".repeat(60) + "\n> " + "nested ".repeat(30), 78);
+    check("quoting: long lines are wrapped so every quoted line fits 78 columns, nesting kept on the pieces, nothing lost",
+      wide.every((l) => l.length <= 78) && wide.filter((l) => l.startsWith("> > ")).length > 1 &&
+        wide.join(" ").replace(/>/g, "").split(/\s+/).filter((w) => w === "word").length === 60);
+    const hostile = th.quoteText("ev\u001b[31mil", "2026\u0007", "hi \u001b[2Jthere\u0000\ttab", 78);
+    check("quoting: control characters in the handle, date or text are removed", hostile.every((l) => !/[\u0000-\u001f\u007f-\u009f]/.test(l)) && hostile[1] === "> hi [2Jthere tab");
+    check("quoting: an empty original gives just the header and a blank line", th.quoteText("A", "2026-01-01", "\n\n", 78).length === 2);
+  }
+  {
+    const dbSrc = fs.readFileSync(path.join(root, "db.ts"), "utf8");
+    const sessionSrc = fs.readFileSync(path.join(root, "session.ts"), "utf8");
+    check("session.ts: R asks 'Quote the original message?' (default no); a quoted line with a refused word is replaced; both editors get the quote",
+      sessionSrc.includes("Quote the original message? (Y/N) [N]") && sessionSrc.includes('containsBadWord(l) ? "> [removed]" : l') &&
+        sessionSrc.includes('quoted.join("\\n")') && sessionSrc.includes("this.postBodyLines = quoted"));
+    check("db.ts: migration 7 adds posts.parent_id and posts.thread_id and gives every existing post its own thread",
+      dbSrc.includes("ALTER TABLE posts ADD COLUMN parent_id INTEGER") && dbSrc.includes("ALTER TABLE posts ADD COLUMN thread_id INTEGER") &&
+        dbSrc.includes("UPDATE posts SET thread_id = id WHERE thread_id IS NULL"));
+    check("db.ts: createPost() puts a reply in its parent's thread only when the parent is on the same board, in one transaction",
+      dbSrc.includes("parent.board_id === boardId") && dbSrc.includes("db.transaction") && dbSrc.includes("valid ? valid.thread_id : null"));
+    check("session.ts: the board list is ordered by thread and indents replies; reading offers R / N / Q",
+      sessionSrc.includes("orderThreads(listPostsForBoard") && sessionSrc.includes("this.postDepth.get(p.id)") && sessionSrc.includes('this.mode = "board_read"') &&
+        sessionSrc.includes("private submitBoardRead"));
+    check("session.ts: a reply has a locked Re: subject, the same level, rate and word rules as a post, and a new topic never inherits a parent",
+      sessionSrc.includes("replySubject(sanitizeSingleLine(post.subject)") && sessionSrc.includes("post.post_level".replace("post.", "board.")) &&
+        sessionSrc.includes("this.pendingParentId = null; // a new topic, not a reply") && sessionSrc.includes("this.pendingSubject, body, this.pendingParentId"));
+  }
+}
+
+// -------------------------------------------------------------- Emberhold: data tables, rules, pacing
+{
+  const ed = require("./ember/data") as typeof import("./ember/data");
+  const er = require("./ember/rules") as typeof import("./ember/rules");
+  const es = require("./ember/sim") as typeof import("./ember/sim");
+  const DAY = 24 * 3600 * 1000;
+  const mk = (calling: "blade" | "shadow" | "sage" = "blade") => er.newHero(calling, "2026-01-01");
+
+  check("emberhold: the tables line up (12 monster tiers of 4, 12 masters, 13 weapons and armours, 12 thresholds, rising)",
+    ed.MONSTERS.length === 12 && ed.MONSTERS.every((m) => m.length === 4) && ed.MASTERS.length === 12 && ed.WEAPONS.length === 13 &&
+      ed.ARMOURS.length === 13 && er.WEAPON_ATK.length === 13 && er.ARMOUR_DEF.length === 13 && ed.XP_TO_CHALLENGE.length === 12 &&
+      ed.XP_TO_CHALLENGE.every((x, i) => i === 0 || x > ed.XP_TO_CHALLENGE[i - 1]) &&
+      er.WEAPON_PRICE.every((p, i) => i === 0 || p > er.WEAPON_PRICE[i - 1]) && er.ARMOUR_PRICE.every((p, i) => i === 0 || p > er.ARMOUR_PRICE[i - 1]));
+  {
+    const text = [...ed.MONSTERS.flat(), ...ed.MASTERS, ...ed.WEAPONS, ...ed.ARMOURS, ...Object.values(ed.CALLINGS).flatMap((c) => [c.name, c.move, c.text])];
+    check("emberhold: every built-in name is plain printable ASCII with no escape or control characters", text.every((t) => /^[\x20-\x7e]+$/.test(t)));
+  }
+  check("emberhold: a seeded generator repeats exactly and stays in [0,1)", (() => {
+    const a = er.seededRng(7), b = er.seededRng(7);
+    for (let i = 0; i < 200; i++) { const x = a(); if (x !== b() || x < 0 || x >= 1) return false; }
+    return er.seededRng(7)() !== er.seededRng(8)();
+  })());
+  check("emberhold: a new hero is level 1, full hit points, 50 gold, with the daily allowances", (() => {
+    const h = mk();
+    return h.level === 1 && h.hp === er.heroMaxHp(1) && h.gold === 50 && h.bank === 0 && h.fightsLeft === 30 && h.pvpLeft === 3 && h.deadUntil === null;
+  })());
+  check("emberhold: a fight with the same seed plays out identically, and always ends", (() => {
+    const run = () => {
+      const h = mk(), r = er.seededRng(99), f = er.startFight(h, er.pickMonster(1, r));
+      const log: string[] = [];
+      for (let i = 0; i < 200 && !f.over; i++) log.push(...er.playRound(h, f, "attack", r).lines);
+      return { over: f.over, log: log.join("|") };
+    };
+    const a = run(), b = run();
+    return a.over !== null && a.log === b.log;
+  })());
+  check("emberhold: nothing is dealt after a fight is over, and a hero's hit points never go below zero", (() => {
+    const h = mk(), r = er.seededRng(5), f = er.startFight(h, er.masterFor(8));
+    while (!f.over) er.playRound(h, f, "attack", r);
+    return f.heroHp >= 0 && f.foeHp >= 0 && er.playRound(h, f, "attack", r).lines.length === 0;
+  })());
+  check("emberhold: the callings do what they say (Blade doubles the next hit, Shadow dodges one blow, Sage heals a third, once)", (() => {
+    const r = () => er.seededRng(3);
+    const blade = mk("blade"), fb = er.startFight(blade, er.pickMonster(1, r()));
+    er.playRound(blade, fb, "special", r());
+    const shadow = mk("shadow"), fs2 = er.startFight(shadow, er.pickMonster(1, r()));
+    const before = fs2.heroHp;
+    er.playRound(shadow, fs2, "special", r());
+    const dodged = fs2.heroHp === before && !fs2.dodging;
+    const sage = mk("sage"); sage.hp = 20;
+    const fg = er.startFight(sage, er.pickMonster(1, r()));
+    const lines = er.playRound(sage, fg, "special", r()).lines.join(" ");
+    const second = er.playRound(sage, fg, "special", r()).lines.join(" ");
+    return fb.specialUsed && fb.foeHp < fb.foe.hp && dodged &&
+      /wounds close/.test(lines) && !/wounds close/.test(second);
+  })());
+  check("emberhold: death costs the carried gold and a tenth of the experience, keeps the bank, and lasts three hours", (() => {
+    const h = mk(); h.gold = 500; h.bank = 700; h.xp = 1000;
+    const now = 5 * DAY;
+    er.applyDeath(h, now);
+    return h.gold === 0 && h.bank === 700 && h.xp === 900 && h.hp === 0 && er.isDead(h, now + 3 * 3600 * 1000 - 1) && !er.isDead(h, now + 3 * 3600 * 1000);
+  })());
+  check("emberhold: reviving happens only when the three hours are up and gives half the hit points", (() => {
+    const h = mk(); h.level = 5;
+    er.applyDeath(h, 0);
+    const early = er.reviveIfDue(h, 3 * 3600 * 1000 - 1);
+    const late = er.reviveIfDue(h, 3 * 3600 * 1000);
+    return !early && late && h.deadUntil === null && h.hp === Math.round(er.heroMaxHp(5) / 2);
+  })());
+  check("emberhold: the daily reset renews fights and player fights once a day, heals the living, and does not heal the dead", (() => {
+    const h = mk(); h.fightsLeft = 0; h.pvpLeft = 0; h.hp = 3;
+    const first = er.dailyReset(h, "2026-01-02");
+    const again = er.dailyReset(h, "2026-01-02");
+    const d = mk(); d.hp = 0; d.deadUntil = 10 * DAY; d.fightsLeft = 0;
+    er.dailyReset(d, "2026-01-02");
+    return first && !again && h.fightsLeft === 30 && h.pvpLeft === 3 && h.hp === er.heroMaxHp(1) && d.fightsLeft === 30 && d.hp === 0;
+  })());
+  check("emberhold: the master can be challenged only with enough experience; a level up heals and never passes level 12", (() => {
+    const h = mk();
+    const no = er.canChallenge(h);
+    h.xp = ed.XP_TO_CHALLENGE[0];
+    const yes = er.canChallenge(h);
+    h.hp = 1; er.levelUp(h);
+    const g = mk(); g.level = 12; er.levelUp(g);
+    return !no && yes && h.level === 2 && h.hp === er.heroMaxHp(2) && g.level === 12;
+  })());
+  check("emberhold: slaying the Wyrm resets the hero but keeps the bank, adds a slay and a lasting bonus (capped at ten)", (() => {
+    const h = mk(); h.level = 12; h.weapon = 12; h.armour = 12; h.gold = 900; h.bank = 4000; h.xp = 70000;
+    const atk0 = er.heroAttack({ ...h, level: 1, weapon: 0, armour: 0 });
+    er.slayReset(h);
+    const ok = h.level === 1 && h.xp === 0 && h.weapon === 0 && h.armour === 0 && h.gold === 0 && h.bank === 4000 && h.slays === 1 &&
+      er.heroAttack(h) === atk0 + 2 && er.heroMaxHp(1, 1) === er.heroMaxHp(1) + 10;
+    const c = mk(); c.slays = 10; er.slayReset(c);
+    return ok && c.slays === 11 && er.heroMaxHp(1, 11) === er.heroMaxHp(1, 10) && er.heroAttack(c) === er.heroAttack({ ...c, slays: 10 });
+  })());
+  check("emberhold: the healer's price rises with level and never goes negative", er.healCost(1, 10) < er.healCost(12, 10) && er.healCost(5, 0) === 0 && er.healCost(5, -4) === 0);
+  {
+    const now = 100 * DAY, ctx = (o: Partial<{ defenderOnline: boolean; attacksOnDefenderToday: number }> = {}) => ({ defenderOnline: false, attacksOnDefenderToday: 0, now, ...o });
+    const a = mk(); a.level = 5;
+    const d = mk(); d.level = 5;
+    check("emberhold: a player fight is allowed on an equal, sleeping, living hero", er.pvpRefusal(a, d, ctx()) === null);
+    check("emberhold: a player fight is refused for an awake defender, a new defender, a distant level, a downed defender, or a tired attacker", (() => {
+      const low = mk(); low.level = 2;
+      const far = mk(); far.level = 8;
+      const down = mk(); down.level = 5; down.deadUntil = now + 1000;
+      const noPvp = mk(); noPvp.level = 5; noPvp.pvpLeft = 0;
+      const hurt = mk(); hurt.level = 5; hurt.hp = 1;
+      const dead = mk(); dead.level = 5; dead.deadUntil = now + 1000;
+      return er.pvpRefusal(a, d, ctx({ defenderOnline: true })) !== null && er.pvpRefusal(mk(), low, ctx()) !== null && er.pvpRefusal(a, far, ctx()) !== null &&
+        er.pvpRefusal(a, down, ctx()) !== null && er.pvpRefusal(noPvp, d, ctx()) !== null && er.pvpRefusal(hurt, d, ctx()) !== null && er.pvpRefusal(dead, d, ctx()) !== null &&
+        er.pvpRefusal(a, d, ctx({ attacksOnDefenderToday: 3 })) !== null && er.pvpRefusal(a, d, ctx({ attacksOnDefenderToday: 2 })) === null;
+    })());
+    check("emberhold: a player fight uses one of the attacker's three, and the winner is paid as designed (xp, a quarter of the loser's carried gold)", (() => {
+      const att = mk(); att.level = 5; att.weapon = 8; att.armour = 8; att.hp = er.heroMaxHp(5);
+      const def = mk(); def.level = 5; def.gold = 400; def.hp = er.heroMaxHp(5);
+      const r = er.resolvePvp(att, def, er.seededRng(1), now);
+      return att.pvpLeft === 2 && r.winner === "attacker" && r.gold === 100 && att.gold === 150 + 0 && def.gold === 300 && r.xp > 0 && att.hp >= 1 && def.hp >= 1;
+    })());
+    check("emberhold: an attacker who loses dies, loses the carried gold (half to the defender) and the defender keeps their own", (() => {
+      const att = mk(); att.level = 5; att.gold = 200; att.hp = er.heroMaxHp(5);
+      const def = mk(); def.level = 5; def.weapon = 8; def.armour = 8; def.gold = 50; def.hp = er.heroMaxHp(5);
+      const r = er.resolvePvp(att, def, er.seededRng(1), now);
+      return r.winner === "defender" && er.isDead(att, now) && att.gold === 0 && def.gold === 150 && r.gold === 100;
+    })());
+    check("emberhold: a player fight never ends in zero or negative hit points for a survivor, and never creates gold", (() => {
+      for (let s = 1; s <= 200; s++) {
+        const att = mk("shadow"), def = mk("sage"); att.level = def.level = 4 + (s % 3);
+        att.gold = s * 7; def.gold = s * 13; att.hp = er.heroMaxHp(att.level); def.hp = er.heroMaxHp(def.level);
+        const total = att.gold + def.gold;
+        er.resolvePvp(att, def, er.seededRng(s), now);
+        if (att.gold + def.gold > total || def.hp < 1 || (!er.isDead(att, now) && att.hp < 1) || att.gold < 0 || def.gold < 0) return false;
+      }
+      return true;
+    })());
+  }
+  {
+    const days: Record<string, number[]> = {};
+    for (const c of ["blade", "shadow", "sage"] as const) {
+      const res: number[] = [];
+      for (let s = 1; s <= 25; s++) res.push(es.simulateRun(c, er.seededRng(s)).days);
+      days[c] = res.sort((x, y) => x - y);
+    }
+    check("emberhold: pacing - a steady player of any calling slays the Wyrm in about three weeks (median 15 to 26 days, nobody under 10 or stuck over 60)",
+      Object.values(days).every((d) => d[12] >= 15 && d[12] <= 26 && d[0] >= 10 && d[24] <= 60), JSON.stringify(Object.fromEntries(Object.entries(days).map(([k, d]) => [k, [d[0], d[12], d[24]]]))));
+  }
+}
+
+// -------------------------------------------------------------- Emberhold: events, store, erasure
+{
+  const Database = require("better-sqlite3") as typeof import("better-sqlite3");
+  const ee = require("./ember/events") as typeof import("./ember/events");
+  const er = require("./ember/rules") as typeof import("./ember/rules");
+  const est = require("./ember/store") as typeof import("./ember/store");
+  const dr = require("./dataRetention") as typeof import("./dataRetention");
+  const DAY = 24 * 3600 * 1000;
+  const T0 = Date.UTC(2026, 0, 10, 12, 0, 0);
+
+  check("emberhold events: every built-in event is well formed (safe id, plain ASCII text, only gold/hp/xp, sane level range)",
+    ee.BUILT_IN_EVENTS.every((e) => /^[A-Za-z0-9._-]{1,40}$/.test(e.id) && /^[\x20-\x7e]{1,160}$/.test(e.text) && e.minLevel >= 1 && e.maxLevel <= 12 && e.minLevel <= e.maxLevel &&
+      e.effects.length >= 1 && e.effects.every((f) => ["gold", "hp", "xp"].includes(f.kind))) &&
+      new Set(ee.BUILT_IN_EVENTS.map((e) => e.id)).size === ee.BUILT_IN_EVENTS.length);
+  check("emberhold events: an effect is clamped to its cap at every level, experience is never taken away, junk numbers count as zero", (() => {
+    for (let l = 1; l <= 12; l++) {
+      for (const k of ["gold", "hp", "xp"] as const) {
+        const big = ee.effectAmount({ kind: k, base: 1e9, perLevel: 1e9 }, l), small = ee.effectAmount({ kind: k, base: -1e9, perLevel: -1e9 }, l);
+        if (big !== ee.effectCap(k, l) || small < -ee.effectCap(k, l) || (k === "xp" && small !== 0)) return false;
+      }
+    }
+    return ee.effectAmount({ kind: "gold", base: NaN, perLevel: 1 }, 3) === 0 && ee.effectAmount({ kind: "gold", base: 1.9, perLevel: 0 }, 3) === 1;
+  })());
+  check("emberhold events: an event never kills (hit points stop at 1), never makes gold negative, and respects the calling and the once-a-day rule", (() => {
+    const h = er.newHero("blade", "d"); h.hp = 2; h.gold = 1;
+    ee.applyEvent(h, { id: "x", text: "t", minLevel: 1, maxLevel: 12, oncePerDay: false, effects: [{ kind: "hp", base: -999, perLevel: 0 }, { kind: "gold", base: -999, perLevel: 0 }] });
+    const sageOnly = { id: "s", text: "t", minLevel: 1, maxLevel: 12, oncePerDay: true, calling: "sage" as const, effects: [{ kind: "xp" as const, base: 1, perLevel: 0 }] };
+    return h.hp === 1 && h.gold === 0 && ee.pickEvent([sageOnly], h, new Set(), er.seededRng(1)) === null &&
+      ee.pickEvent([sageOnly], { level: 1, calling: "sage" }, new Set(), er.seededRng(1)) === sageOnly && ee.pickEvent([sageOnly], { level: 1, calling: "sage" }, new Set(["s"]), er.seededRng(1)) === null;
+  })());
+
+  const db = new Database(":memory:");
+  db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, handle TEXT NOT NULL, security_level INTEGER NOT NULL DEFAULT 1, password_hash TEXT, real_name TEXT, email TEXT, registered_ip TEXT, credits INTEGER DEFAULT 0, last_login_at TEXT);" +
+    "CREATE TABLE login_attempts (handle_attempted TEXT); CREATE TABLE private_messages (from_user_id INTEGER, to_user_id INTEGER, created_at TEXT); CREATE TABLE posts (author_id INTEGER);" +
+    "INSERT INTO users (id, handle) VALUES (1, 'Alice'), (2, 'Bob');");
+  const s = est.createStore(db);
+  check("emberhold store: no hero until one is made; one hero per member; a bad calling is refused",
+    s.getHero(1, T0) === null && !s.createHero(1, "wizard" as never, T0).ok && s.createHero(1, "blade", T0).ok && !s.createHero(1, "sage", T0).ok && s.getHero(1, T0)?.calling === "blade");
+  check("emberhold store: banking moves gold both ways, refuses too much, zero, fractions and negatives", (() => {
+    const before = s.getHero(1, T0) as import("./ember/rules").Hero;
+    const a = s.bank(1, "deposit", 20, T0), b = s.bank(1, "deposit", 1000, T0), c = s.bank(1, "withdraw", 5, T0);
+    const bad = [0, -3, 1.5, NaN].map((n) => s.bank(1, "deposit", n, T0).ok);
+    const h = s.getHero(1, T0) as import("./ember/rules").Hero;
+    return a.ok && !b.ok && c.ok && !bad.some(Boolean) && h.gold === before.gold - 15 && h.bank === 15 && !s.bank(1, "withdraw", 16, T0).ok;
+  })());
+  check("emberhold store: buying takes carried gold only, gives the trade-in, refuses what is not affordable or not better", (() => {
+    const poor = s.buy(1, "weapon", 5, T0);
+    const knife = s.buy(1, "weapon", 1, T0); // 55 gold, hero has 35
+    s.bank(1, "withdraw", 15, T0);
+    const h0 = s.getHero(1, T0) as import("./ember/rules").Hero; // 50 gold
+    const ok = s.buy(1, "weapon", 1, T0);
+    const again = s.buy(1, "weapon", 1, T0);
+    const junk = [0, 13, 1.5].map((t) => s.buy(1, "armour", t, T0).ok);
+    const h1 = s.getHero(1, T0) as import("./ember/rules").Hero;
+    return !poor.ok && !knife.ok && h0.gold === 50 && !ok.ok && h1.weapon === 0 && !again.ok && !junk.some(Boolean) && (() => {
+      db.prepare("UPDATE ember_heroes SET gold = 500 WHERE user_id = 1").run();
+      const a = s.buy(1, "weapon", 1, T0), b = s.buy(1, "weapon", 2, T0);
+      const h2 = s.getHero(1, T0) as import("./ember/rules").Hero;
+      return a.ok && a.paid === er.WEAPON_PRICE[1] && b.ok && b.paid === er.WEAPON_PRICE[2] - Math.floor(er.WEAPON_PRICE[1] / 2) && h2.weapon === 2 && h2.gold === 500 - a.paid - b.paid && !s.buy(1, "weapon", 1, T0).ok;
+    })();
+  })());
+  check("emberhold store: healing charges the right price, heals only what is missing, is limited by gold, and is refused for the dead", (() => {
+    s.createHero(2, "sage", T0);
+    const hurt = () => { db.prepare("UPDATE ember_heroes SET hp = 10 WHERE user_id = 2").run(); };
+    hurt();
+    const r = s.heal(2, 1000, T0) as { ok: true; healed: number; paid: number };
+    const h = s.getHero(2, T0) as import("./ember/rules").Hero;
+    const well = s.heal(2, 5, T0);
+    db.prepare("UPDATE ember_heroes SET hp = 10, gold = 0 WHERE user_id = 2").run();
+    const broke = s.heal(2, 5, T0);
+    db.prepare("UPDATE ember_heroes SET hp = 0, gold = 100, dead_until = ? WHERE user_id = 2").run(T0 + 3600000);
+    const dead = s.heal(2, 5, T0);
+    return r.ok && r.healed === er.heroMaxHp(1) - 10 - 0 && h.hp === er.heroMaxHp(1) && r.paid === er.healCost(1, r.healed) && !well.ok && !broke.ok && !dead.ok;
+  })());
+  check("emberhold store: a woodland trip costs one fight, the fight is saved, and a second trip is refused while it is open", (() => {
+    db.prepare("UPDATE ember_heroes SET hp = 52, gold = 10, dead_until = NULL, fights_left = 30 WHERE user_id = 2").run();
+    db.prepare("UPDATE ember_heroes SET fight = NULL WHERE user_id = 2").run();
+    const t = s.thornwood(2, () => 0.5, T0);
+    const left = (s.getHero(2, T0) as import("./ember/rules").Hero).fightsLeft;
+    const f = s.currentFight(2);
+    const blocked = s.thornwood(2, () => 0.5, T0);
+    const again = s.currentFight(2);
+    return t.ok && t.kind === "fight" && left === 29 && f !== null && !blocked.ok && again !== null && again.foeHp === f.foeHp;
+  })());
+  check("emberhold store: fighting to the end ends the saved fight; a win pays, a loss kills (gold gone, news line, three hours)", (() => {
+    let sawWin = false, sawDeath = false;
+    for (let seed = 1; seed <= 40 && !(sawWin && sawDeath); seed++) {
+      const rng = er.seededRng(seed);
+      db.prepare("UPDATE ember_heroes SET hp = ?, gold = 77, xp = 0, dead_until = NULL, fights_left = 30, fight = NULL WHERE user_id = 2").run(seed % 2 ? 52 : 6);
+      const t = s.thornwood(2, () => 0.9, T0);
+      if (!t.ok) return false;
+      let last: ReturnType<typeof s.fightRound> | null = null;
+      for (let i = 0; i < 100; i++) { last = s.fightRound(2, "attack", rng, T0); if (!last.ok || last.over) break; }
+      if (!last || !last.ok || !last.over || s.currentFight(2) !== null) return false;
+      const h = s.getHero(2, T0) as import("./ember/rules").Hero;
+      if (last.over === "won" && last.xp > 0) { sawWin = true; if (h.xp !== last.xp || h.gold !== 77 + last.gold) return false; }
+      if (last.over === "lost") {
+        sawDeath = true;
+        if (h.gold !== 0 || h.deadUntil !== T0 + 3 * 3600000 || h.hp !== 0 || !s.recentNews(5, T0).some((n) => n.text === "Bob was slain by a " + last!.fight.foe.name + " in the Thornwood.")) return false;
+      }
+    }
+    return sawWin && sawDeath;
+  })());
+  check("emberhold: healing even one point always costs at least a coin", er.healCost(1, 1) >= 1 && er.healCost(12, 1) >= 1);
+  check("emberhold store: the dead cannot hunt; they are revived after three hours with half their hit points, and a new UTC day renews the fights", (() => {
+    db.prepare("UPDATE ember_heroes SET hp = 0, dead_until = ?, fight = NULL, fights_left = 0 WHERE user_id = 2").run(T0 + 3 * 3600000);
+    const dead = s.thornwood(2, () => 0.9, T0 + 1000);
+    const back = s.getHero(2, T0 + 3 * 3600000) as import("./ember/rules").Hero;
+    const nextDay = s.getHero(2, T0 + DAY) as import("./ember/rules").Hero;
+    return !dead.ok && back.deadUntil === null && back.hp === Math.round(er.heroMaxHp(1) / 2) && back.fightsLeft === 0 && nextDay.fightsLeft === 30 && nextDay.hp === er.heroMaxHp(1);
+  })());
+  check("emberhold store: a new day gives fights again; a corrupt saved fight is ignored, not trusted", (() => {
+    db.prepare("UPDATE ember_heroes SET fights_left = 0, fight = NULL, dead_until = NULL WHERE user_id = 2").run();
+    const none = s.thornwood(2, () => 0.9, T0 + 2 * DAY);
+    for (const bad of ["nonsense", '{"foe":{"name":"x"}}', '{"foe":{"name":"x","tier":1,"hp":1,"atk":1,"def":1,"xp":1,"gold":1},"foeHp":-5,"heroHp":1,"round":0}']) {
+      db.prepare("UPDATE ember_heroes SET fight = ? WHERE user_id = 2").run(bad);
+      if (s.currentFight(2) !== null) return false;
+    }
+    return none.ok;
+  })());
+  check("emberhold store: news keeps only plain text, is capped, newest first, and is dropped after 14 days", (() => {
+    s.addNews("A hero \u001b[31mfell\u0007", T0);
+    s.addNews("x".repeat(500), T0 + 1);
+    s.addNews("old", T0 - 20 * DAY);
+    const n = s.recentNews(10, T0 + 2);
+    return n.every((r) => /^[\x20-\x7e]+$/.test(r.text) && r.text.length <= 120) && n.some((r) => r.text === "A hero [31mfell") && !n.some((r) => r.text === "old") && n[0].text.startsWith("xxx");
+  })());
+  check("emberhold masters: a challenge needs the experience, is refused for the dead and at level 12 without the Wyrm's experience, costs no woodland fight, and cannot be fled", (() => {
+    const set = (sql: string) => db.prepare(`UPDATE ember_heroes SET ${sql} WHERE user_id = 1`).run();
+    set("level = 1, xp = 179, hp = 40, fight = NULL, dead_until = NULL, fights_left = 30, gold = 77");
+    const early = s.challenge(1, T0);
+    set("xp = 180, dead_until = " + (T0 + 1000));
+    const dead = s.challenge(1, T0);
+    set("dead_until = NULL, level = 12, xp = 100");
+    const top = s.challenge(1, T0);
+    set("level = 1, xp = 180");
+    const ok = s.challenge(1, T0);
+    const fight = s.currentFight(1);
+    const left = (s.getHero(1, T0) as import("./ember/rules").Hero).fightsLeft;
+    const run = s.fightRound(1, "run", er.seededRng(1), T0);
+    const still = s.currentFight(1) !== null;
+    set("fight = NULL");
+    return !early.ok && !dead.ok && !top.ok && ok.ok && ok.foe.name === "Warden Hale" && fight !== null && fight.master === true && left === 30 && !run.ok && still;
+  })());
+  check("emberhold masters: beating the master raises the level, heals fully, keeps experience and gold, and adds a news line", (() => {
+    db.prepare("UPDATE ember_heroes SET level = 1, xp = 180, hp = 40, weapon = 12, armour = 12, gold = 77, fight = NULL, dead_until = NULL WHERE user_id = 1").run();
+    if (!s.challenge(1, T0).ok) return false;
+    const rng = er.seededRng(4);
+    let last: ReturnType<typeof s.fightRound> | null = null;
+    for (let i = 0; i < 100; i++) { last = s.fightRound(1, "attack", rng, T0); if (!last.ok || last.over) break; }
+    const h = s.getHero(1, T0) as import("./ember/rules").Hero;
+    return !!last && last.ok && last.over === "won" && last.leveledTo === 2 && last.xp === 0 && last.gold === 0 && h.level === 2 && h.xp === 180 && h.gold === 77 &&
+      h.hp === er.heroMaxHp(2) && s.recentNews(10, T0 + 5).some((n) => n.text === "Alice defeated Warden Hale and reached level 2.");
+  })());
+  check("emberhold masters: losing to the master leaves the hero at 1 hit point - alive, with gold and experience intact, and free to try again", (() => {
+    db.prepare("UPDATE ember_heroes SET level = 1, xp = 180, hp = 1, weapon = 0, armour = 0, gold = 77, fight = NULL, dead_until = NULL WHERE user_id = 1").run();
+    if (!s.challenge(1, T0).ok) return false;
+    const rng = er.seededRng(9);
+    let last: ReturnType<typeof s.fightRound> | null = null;
+    for (let i = 0; i < 100; i++) { last = s.fightRound(1, "attack", rng, T0); if (!last.ok || last.over) break; }
+    const h = s.getHero(1, T0) as import("./ember/rules").Hero;
+    return !!last && last.ok && last.over === "lost" && h.hp === 1 && h.deadUntil === null && h.gold === 77 && h.xp === 180 && h.level === 1 && s.currentFight(1) === null;
+  })());
+  {
+    const mm = require("./ember/modules") as typeof import("./ember/modules");
+    const os = require("os") as typeof import("os");
+    const exampleText = fs.readFileSync(path.join(__dirname, "..", "examples", "ember-module-example.json"), "utf8");
+    const example = JSON.parse(exampleText);
+    const mutate = (f: (m: any) => void): string => { const m = JSON.parse(exampleText); f(m); return JSON.stringify(m); };
+    const parsed = mm.parseModule(exampleText);
+    check("emberhold modules: the example module file loads (2 events, 1 building, ids prefixed with the module name)",
+      parsed.ok && parsed.value.events.length === 2 && parsed.value.buildings.length === 1 && parsed.value.events[0].id === "wayside.pedlar" && parsed.value.buildings[0].key === "C");
+    const bad: Array<[string, string]> = [
+      ["not JSON", "{oops"], ["a list", "[]"], ["an unknown top field", mutate((m) => { m.script = "x"; })], ["__proto__ as a field", '{"__proto__":{},"format":1}'],
+      ["format 2", mutate((m) => { m.format = 2; })], ["module id with capitals", mutate((m) => { m.module = "Way"; })], ["module id with a dot", mutate((m) => { m.module = "a.b"; })],
+      ["event id with capitals", mutate((m) => { m.events[0].id = "Pedlar"; })], ["duplicate ids", mutate((m) => { m.events[1].id = "pedlar"; })],
+      ["an escape character in text", mutate((m) => { m.events[0].text = "hi \u001b[2J"; })], ["accented text", mutate((m) => { m.events[0].text = "café"; })],
+      ["text over 160", mutate((m) => { m.events[0].text = "x".repeat(161); })], ["text with a trailing space", mutate((m) => { m.events[0].text = "hello "; })],
+      ["an effect kind that is not allowed", mutate((m) => { m.events[0].effects[0].kind = "item"; })], ["a huge base", mutate((m) => { m.events[0].effects[0].base = 9999; })],
+      ["a fractional perLevel", mutate((m) => { m.events[0].effects[0].perLevel = 1.5; })], ["a string base", mutate((m) => { m.events[0].effects[0].base = "5"; })],
+      ["an extra effect field", mutate((m) => { m.events[0].effects[0].cmd = "x"; })], ["no effects on an event", mutate((m) => { m.events[0].effects = []; })],
+      ["four effects", mutate((m) => { m.events[0].effects = [1, 2, 3, 4].map(() => ({ kind: "gold", base: 1 })); })], ["oncePerDay as text", mutate((m) => { m.events[0].oncePerDay = "yes"; })],
+      ["an unknown calling", mutate((m) => { m.events[0].calling = "wizard"; })], ["min above max level", mutate((m) => { m.events[0].minLevel = 9; m.events[0].maxLevel = 3; })],
+      ["level 13", mutate((m) => { m.events[0].maxLevel = 13; })], ["a lowercase building key", mutate((m) => { m.buildings[0].key = "c"; })],
+      ["a building key the game uses", mutate((m) => { m.buildings[0].key = "T"; })], ["five choices", mutate((m) => { m.buildings[0].choices = [1, 2, 3, 4, 5].map((i) => ({ label: "L" + i, text: "t", effects: [] })); })],
+      ["no choices", mutate((m) => { m.buildings[0].choices = []; })], ["nothing in the module", mutate((m) => { delete m.events; delete m.buildings; })],
+      ["a file over the size limit", JSON.stringify({ ...example, title: "x".repeat(30000) })],
+    ];
+    const accepted = bad.filter(([, text]) => mm.parseModule(text).ok).map(([name]) => name);
+    check("emberhold modules: every kind of bad file is refused whole, with a reason", accepted.length === 0 && bad.every(([, t]) => { const r = mm.parseModule(t); return !r.ok && r.reason.length > 0 && r.reason.length < 200 && /^[\x20-\x7e]+$/.test(r.reason); }), accepted.join(" | "));
+    check("emberhold modules: a module cannot be given a letter another module has, or a module id already used; the first file by name wins", (() => {
+      const other = mutate((m) => { m.module = "other"; });
+      const sameLetter = mutate((m) => { m.module = "third"; });
+      const r = mm.assembleModules([{ file: "b.json", text: other }, { file: "a.json", text: exampleText }, { file: "c.json", text: exampleText }, { file: "d.json", text: sameLetter }]);
+      return r.accepted.length === 1 && r.accepted[0].file === "a.json" && r.rejected.length === 3 && r.events.length === 2 && r.buildings.length === 1;
+    })());
+    check("emberhold modules: reading a folder - a missing folder is simply empty, only *.json files count, a good and a bad file are separated", (() => {
+      const empty = mm.loadModuleDir(path.join(os.tmpdir(), "no-such-ember-dir-" + Date.now()));
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ember-mod-"));
+      fs.writeFileSync(path.join(dir, "good.json"), exampleText);
+      fs.writeFileSync(path.join(dir, "bad.json"), "{nope");
+      fs.writeFileSync(path.join(dir, "notes.txt"), "ignored");
+      const r = mm.loadModuleDir(dir);
+      fs.rmSync(dir, { recursive: true, force: true });
+      return empty.accepted.length === 0 && empty.rejected.length === 0 && r.accepted.length === 1 && r.rejected.length === 1 && r.rejected[0].file === "bad.json";
+    })());
+    check("emberhold modules: a building works once a day, only for its levels, and an event module is used by the Thornwood", (() => {
+      const mods = mm.assembleModules([{ file: "a.json", text: exampleText }]);
+      const chapel = mods.buildings[0];
+      const set = (sql: string) => db.prepare(`UPDATE ember_heroes SET ${sql} WHERE user_id = 1`).run();
+      set(`level = 3, hp = 10, gold = 100, xp = 0, fight = NULL, dead_until = NULL, events_used = '[]', fights_left = 30, day = '${est.utcDay(T0)}'`);
+      const first = s.visitBuilding(1, chapel, 0, T0);
+      const again = s.visitBuilding(1, chapel, 1, T0);
+      const nextDay = s.visitBuilding(1, chapel, 1, T0 + DAY);
+      const noChoice = s.visitBuilding(1, chapel, 9, T0 + 2 * DAY);
+      set("level = 3, dead_until = " + (T0 + 3 * DAY + 5000));
+      const dead = s.visitBuilding(1, chapel, 0, T0 + 3 * DAY);
+      const small = { ...chapel, id: "x.small", minLevel: 5 };
+      set("dead_until = NULL, events_used = '[]'");
+      const tooLow = s.visitBuilding(1, small, 0, T0 + 4 * DAY);
+      const h = s.getHero(1, T0) as import("./ember/rules").Hero;
+      set(`level = 3, hp = 20, gold = 100, xp = 0, fight = NULL, dead_until = NULL, events_used = '[]', fights_left = 30, day = '${est.utcDay(T0 + 9 * DAY)}'`);
+      const ev = s.thornwood(1, () => 0, T0 + 9 * DAY, mods.events);
+      const h2 = s.getHero(1, T0 + 9 * DAY) as import("./ember/rules").Hero;
+      return first.ok && first.lines.some((l) => l === "You recover 17 hit points.") && !again.ok && nextDay.ok && nextDay.lines.some((l) => l === "You lose 14 gold.") && !noChoice.ok && !dead.ok && !tooLow.ok &&
+        h.level === 3 && ev.ok && ev.kind === "event" && ev.lines[0].startsWith("A pedlar") && h2.gold === 100 - 12 && h2.xp === 13;
+    })());
+  }
+  check("emberhold wyrm: slaying Skarn resets the hero to level 1 (gear and carried gold gone, bank kept), adds a slay, records the days, and tells the news", (() => {
+    db.prepare("UPDATE ember_heroes SET level = 12, xp = 64760, hp = 5000, weapon = 12, armour = 12, slays = 10, bank = 4000, gold = 300, fight = NULL, dead_until = NULL, day = ?, run_started = ? WHERE user_id = 1")
+      .run(est.utcDay(T0), T0 - Math.round(4.5 * DAY));
+    if (!s.challenge(1, T0).ok) return false;
+    const rng = er.seededRng(11);
+    let last: ReturnType<typeof s.fightRound> | null = null;
+    for (let i = 0; i < 200; i++) { last = s.fightRound(1, "attack", rng, T0); if (!last.ok || last.over) break; }
+    const h = s.getHero(1, T0) as import("./ember/rules").Hero;
+    const list = s.slayers(5);
+    return !!last && last.ok && last.over === "won" && last.slain !== null && last.slain.days === 5 && last.slain.slays === 11 && h.level === 1 && h.xp === 0 && h.weapon === 0 &&
+      h.armour === 0 && h.gold === 0 && h.bank === 4000 && h.slays === 11 && h.hp === er.heroMaxHp(1, 11) && list.length === 1 && list[0].handle === "Alice" && list[0].slayNo === 11 && list[0].days === 5 &&
+      s.recentNews(10, T0 + 5).some((n) => n.text === "Alice has slain Skarn the Cinder Wyrm, after 5 days!");
+  })());
+  check("emberhold wyrm: losing to the Wyrm leaves the hero at 1 hit point, still level 12, with nothing lost and no record made", (() => {
+    db.prepare("UPDATE ember_heroes SET level = 12, xp = 64760, hp = 1, weapon = 0, armour = 0, slays = 0, bank = 10, gold = 300, fight = NULL, dead_until = NULL WHERE user_id = 1").run();
+    if (!s.challenge(1, T0).ok) return false;
+    const rng = er.seededRng(12);
+    let last: ReturnType<typeof s.fightRound> | null = null;
+    for (let i = 0; i < 200; i++) { last = s.fightRound(1, "attack", rng, T0); if (!last.ok || last.over) break; }
+    const h = s.getHero(1, T0) as import("./ember/rules").Hero;
+    return !!last && last.ok && last.over === "lost" && last.slain === null && h.level === 12 && h.hp === 1 && h.gold === 300 && h.deadUntil === null && s.slayers(5).length === 1;
+  })());
+  check("emberhold store: a table made by an older version (no run_started column) is upgraded and still works", (() => {
+    const old = new Database(":memory:");
+    old.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, handle TEXT);INSERT INTO users VALUES (1, 'Zed');" +
+      "CREATE TABLE ember_heroes (user_id INTEGER PRIMARY KEY, calling TEXT NOT NULL, level INTEGER NOT NULL, xp INTEGER NOT NULL, hp INTEGER NOT NULL, weapon INTEGER NOT NULL, armour INTEGER NOT NULL, gold INTEGER NOT NULL, bank INTEGER NOT NULL, slays INTEGER NOT NULL DEFAULT 0, fights_left INTEGER NOT NULL, pvp_left INTEGER NOT NULL, day TEXT NOT NULL, dead_until INTEGER, fight TEXT, events_used TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL, last_played_at INTEGER);" +
+      `INSERT INTO ember_heroes (user_id, calling, level, xp, hp, weapon, armour, gold, bank, fights_left, pvp_left, day, created_at) VALUES (1, 'sage', 3, 10, 50, 1, 1, 5, 0, 30, 3, '${est.utcDay(T0)}', ${T0});`);
+    const s2 = est.createStore(old);
+    est.createStore(old); // twice is harmless
+    const cols = (old.prepare("PRAGMA table_info(ember_heroes)").all() as Array<{ name: string }>).map((c) => c.name);
+    return cols.includes("run_started") && s2.getHero(1, T0)?.level === 3;
+  })());
+  {
+    type H = import("./ember/rules").Hero;
+    db.exec("INSERT INTO users (id, handle) VALUES (3, 'Cara'), (4, 'Dan'), (5, 'Eve'), (6, 'Fay')");
+    for (const id of [3, 4, 5, 6]) s.createHero(id, "blade", T0);
+    type Cols = Record<string, string | number | null>;
+    const set = (id: number, ...parts: Cols[]) => {
+      const cols: Cols = Object.assign({}, ...parts);
+      const names = Object.keys(cols);
+      db.prepare(`UPDATE ember_heroes SET ${names.map((n) => n + " = ?").join(", ")} WHERE user_id = ${id}`).run(...names.map((n) => cols[n]));
+    };
+    const strong: Cols = { xp: 0, day: est.utcDay(T0), level: 5, hp: 100, weapon: 12, armour: 12, fight: null, dead_until: null, pvp_left: 3, fights_left: 30, gold: 50 };
+    const weak: Cols = { xp: 0, day: est.utcDay(T0), level: 5, hp: 100, weapon: 0, armour: 0, fight: null, dead_until: null, pvp_left: 3, gold: 400 };
+    const reset = () => { db.exec("DELETE FROM ember_attacks; DELETE FROM ember_notices;"); };
+    check("emberhold ambush: refused for yourself, an awake hero, a new hero, a distant level, a dead hero, no ambushes left, or three already today", (() => {
+      reset();
+      set(3, strong); set(4, weak);
+      const rng = er.seededRng(1);
+      const self = s.attack(3, 3, false, rng, T0), awake = s.attack(3, 4, true, rng, T0), nobody = s.attack(3, 99, false, rng, T0);
+      set(4, weak, { level: 2 }); const newbie = s.attack(3, 4, false, rng, T0);
+      set(4, weak, { level: 9 }); const far = s.attack(3, 4, false, rng, T0);
+      set(4, weak, { hp: 0, dead_until: T0 + 5000 }); const dead = s.attack(3, 4, false, rng, T0);
+      set(4, weak); set(3, strong, { pvp_left: 0 }); const tired = s.attack(3, 4, false, rng, T0);
+      set(3, strong);
+      for (let i = 0; i < 3; i++) db.prepare("INSERT INTO ember_attacks (attacker_id, defender_id, day) VALUES (5, 4, ?)").run(est.utcDay(T0));
+      const enough = s.attack(3, 4, false, rng, T0);
+      const nextDay = s.attack(3, 4, false, rng, T0 + DAY);
+      return [self, awake, nobody, newbie, far, dead, tired, enough].every((r) => !r.ok) && nextDay.ok;
+    })());
+    check("emberhold ambush: a win pays xp and a quarter of the carried gold, uses one ambush, ends the sleeper's open fight, and tells the victim once", (() => {
+      reset();
+      set(3, strong); set(4, weak, { fight: '{"foe":{"name":"x","tier":1,"hp":5,"atk":1,"def":1,"xp":1,"gold":1},"foeHp":5,"heroHp":5,"round":1}' });
+      const r = s.attack(3, 4, false, er.seededRng(2), T0);
+      const a = s.getHero(3, T0) as H, d = s.getHero(4, T0) as H;
+      const notes = s.takeNotices(4);
+      return r.ok && r.winner === "attacker" && r.gold === 100 && r.xp > 0 && a.gold === 150 && d.gold === 300 && a.pvpLeft === 2 && a.xp === r.xp && s.currentFight(4) === null &&
+        notes.length === 1 && notes[0] === "Cara ambushed you while you slept and stole 100 gold." && s.takeNotices(4).length === 0 &&
+        s.recentNews(10, T0 + 5).some((n) => n.text === "Cara ambushed Dan in their sleep and took 100 gold.") &&
+        (db.prepare("SELECT COUNT(*) AS n FROM ember_attacks WHERE attacker_id = 3 AND defender_id = 4").get() as { n: number }).n === 1;
+    })());
+    check("emberhold ambush: a losing attacker dies, loses the carried gold (half to the victim), and the victim is told they won", (() => {
+      reset();
+      set(3, weak, { gold: 200 }); set(4, strong);
+      const r = s.attack(3, 4, false, er.seededRng(2), T0);
+      const a = s.getHero(3, T0) as H, d = s.getHero(4, T0) as H;
+      const notes = s.takeNotices(4);
+      return r.ok && r.winner === "defender" && r.attackerDied && a.gold === 0 && a.deadUntil === T0 + 3 * 3600000 && d.gold === 50 + 100 &&
+        notes.length === 1 && notes[0].startsWith("Cara tried to ambush you") && s.recentNews(10, T0 + 5).some((n) => n.text === "Cara was slain trying to ambush Dan.");
+    })());
+    check("emberhold ambush: the roll of heroes lists everyone strongest first and leaves out erased members; notices are capped at twenty", (() => {
+      const list = s.heroList(50);
+      const sorted = list.every((x, i) => i === 0 || list[i - 1].level > x.level || (list[i - 1].level === x.level && list[i - 1].xp >= x.xp));
+      reset();
+      set(6, strong); set(3, strong);
+      for (let i = 0; i < 25; i++) db.prepare("INSERT INTO ember_notices (user_id, at, text) VALUES (6, ?, ?)").run(T0, "n" + i);
+      s.attack(3, 6, false, er.seededRng(3), T0);
+      const n = (db.prepare("SELECT COUNT(*) AS c FROM ember_notices WHERE user_id = 6").get() as { c: number }).c;
+      return list.length >= 5 && sorted && n <= 21;
+    })());
+    check("emberhold ambush: erasing an account deletes its notices and ambush records", (() => {
+      s.attack(3, 4, false, er.seededRng(5), T0 + DAY);
+      const r = dr.eraseAccount(db, "Dan", { deletePosts: false, dryRun: false });
+      const left = (db.prepare("SELECT COUNT(*) AS c FROM ember_attacks WHERE attacker_id = 4 OR defender_id = 4").get() as { c: number }).c +
+        (db.prepare("SELECT COUNT(*) AS c FROM ember_notices WHERE user_id = 4").get() as { c: number }).c +
+        (db.prepare("SELECT COUNT(*) AS c FROM ember_heroes WHERE user_id = 4").get() as { c: number }).c;
+      return r.ok && left === 0 && !s.heroList(50).some((x) => x.handle === "Dan");
+    })());
+  }
+  check("emberhold: erasing an account deletes the hero and replaces the handle in news; a dry run changes nothing", (() => {
+    const before = (db.prepare("SELECT COUNT(*) AS n FROM ember_heroes WHERE user_id = 2").get() as { n: number }).n;
+    const dry = dr.eraseAccount(db, "Bob", { deletePosts: false, dryRun: true });
+    const still = (db.prepare("SELECT COUNT(*) AS n FROM ember_heroes WHERE user_id = 2").get() as { n: number }).n;
+    s.addNews("Bob reached level 3.", T0);
+    const real = dr.eraseAccount(db, "Bob", { deletePosts: false, dryRun: false });
+    const gone = (db.prepare("SELECT COUNT(*) AS n FROM ember_heroes WHERE user_id = 2").get() as { n: number }).n;
+    const texts = (db.prepare("SELECT text FROM ember_news").all() as { text: string }[]).map((r) => r.text);
+    return before === 1 && dry.ok && still === 1 && real.ok && gone === 0 && !texts.some((t) => t.includes("Bob")) && texts.includes("deleted_2 reached level 3.");
+  })());
+  {
+    const src = fs.readFileSync(path.join(__dirname, "games", "emberhold.ts"), "utf8");
+    check("emberhold screens: no raw escape characters in the source; colour only through screen.ts; registered in the games list",
+      !/\\x1b|\\u001b|\\033/i.test(src) && src.includes('from "../screen"') && fs.readFileSync(path.join(__dirname, "games", "index.ts"), "utf8").includes("emberhold.run"));
+  }
+}
+
 console.log(`\n${checks} checks, ${failures} failed.`);
 if (failures > 0) process.exitCode = 1;
 else console.log("All hardening pure-logic checks passed.");

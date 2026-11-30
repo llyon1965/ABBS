@@ -27,7 +27,8 @@
 // Wordstar, Football, Dragonslayer and Presidential Campaign keep state
 // shared between callers (a word / hall-of-fame champion / the current
 // President in the database - see db.ts); Quadrant Conflict is a full
-// persistent shared-galaxy game with its own tables (src/quadrant/); all the
+// persistent shared-galaxy game with its own tables (src/quadrant/); Emberhold is
+// an original persistent shared fantasy game with its own tables (src/ember/); all the
 // others are single-player and remember nothing.
 
 import { GameDescriptor } from "./engine";
@@ -44,6 +45,7 @@ import * as depthCharge from "./depthCharge";
 import * as dice from "./dice";
 import * as doubleOrNothing from "./doubleOrNothing";
 import * as dragonslayer from "./dragonslayer";
+import * as emberhold from "./emberhold";
 import * as estimate from "./estimate";
 import * as findBoga from "./findBoga";
 import * as flightPilot from "./flightPilot";
@@ -80,6 +82,13 @@ import * as wordstar from "./wordstar";
 import * as xPotion from "./xPotion";
 
 export const GAMES: GameDescriptor[] = [
+  // The two big persistent shared games come first, then the rest alphabetically.
+  { name: emberhold.NAME, description: emberhold.DESCRIPTION, run: emberhold.run },
+  {
+    name: quadrantConflict.NAME,
+    description: quadrantConflict.DESCRIPTION,
+    run: quadrantConflict.run,
+  },
   { name: wrestling.NAME, description: wrestling.DESCRIPTION, run: wrestling.run },
   { name: basketball.NAME, description: basketball.DESCRIPTION, run: basketball.run },
   { name: battleship.NAME, description: battleship.DESCRIPTION, run: battleship.run },
@@ -152,11 +161,6 @@ export const GAMES: GameDescriptor[] = [
     name: presidentialCampaign.NAME,
     description: presidentialCampaign.DESCRIPTION,
     run: presidentialCampaign.run,
-  },
-  {
-    name: quadrantConflict.NAME,
-    description: quadrantConflict.DESCRIPTION,
-    run: quadrantConflict.run,
   },
   { name: quiz.NAME, description: quiz.DESCRIPTION, run: quiz.run },
   { name: slotMachine.NAME, description: slotMachine.DESCRIPTION, run: slotMachine.run },

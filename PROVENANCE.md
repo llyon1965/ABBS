@@ -219,3 +219,12 @@ Totals: **A** 3 (Hacker Master, Hangman, Wordstar); **B** 18; **C** 25; **D** 1.
   made into derivative works. Hence: no conversion to WOFF2, no subsetting.
 - Credit: shown on the credits screen (`src/credits.ts`, "V"). The licence allows Kreative
   Software to change its terms without notice; this file records the version accepted (1.2f).
+
+## Emberhold (added in 1.2.0)
+
+Emberhold is an original game written for this port. It is a clean-room design in the general spirit of the
+classic BBS "door" fantasy games: its rules, numbers, monsters, masters, items and text were written from
+scratch, and no code, text or data tables were copied from, or derived from reading, any other game's source
+(including web re-implementations of such games). Its name was chosen to be distinct from existing titles.
+It is covered by this project's MIT licence like the rest of the code written for the port. Modules written by
+other people for Emberhold remain the copyright of their authors (see `EMBER-MODULES.md`).

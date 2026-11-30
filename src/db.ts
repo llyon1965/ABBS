@@ -186,6 +186,28 @@ if (!userColumns4.some((c) => c.name === "colour")) {
   console.log("Migrated: added users.colour.");
 }
 
+// Migration 6: users.editor (1.1): 0 = the line editor (the default for every member), 1 = the
+// full-screen message editor. Presentation only.
+const userColumns5 = db.prepare("PRAGMA table_info(users)").all() as Array<{ name: string }>;
+if (!userColumns5.some((c) => c.name === "editor")) {
+  db.exec("ALTER TABLE users ADD COLUMN editor INTEGER NOT NULL DEFAULT 0");
+  console.log("Migrated: added users.editor.");
+}
+
+// Migration 7: threading (1.1). posts.parent_id = the post a reply answers (NULL for a new topic);
+// posts.thread_id = the id of the thread's first post. Every existing post becomes a one-message thread
+// (thread_id = its own id), so nothing already posted changes. See threads.ts.
+const postColumns = db.prepare("PRAGMA table_info(posts)").all() as Array<{ name: string }>;
+if (!postColumns.some((c) => c.name === "parent_id")) {
+  db.exec("ALTER TABLE posts ADD COLUMN parent_id INTEGER");
+  console.log("Migrated: added posts.parent_id.");
+}
+if (!postColumns.some((c) => c.name === "thread_id")) {
+  db.exec("ALTER TABLE posts ADD COLUMN thread_id INTEGER");
+  console.log("Migrated: added posts.thread_id.");
+}
+db.exec("UPDATE posts SET thread_id = id WHERE thread_id IS NULL");
+
 // Indexes for the lookups run on EVERY login attempt / registration -
 // kept cheap so that a flood of attempts can't itself become a
 // slow-query problem. Created after the migrations above so the ip
@@ -195,6 +217,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_login_attempts_ip ON login_attempts (ip, at);
   CREATE INDEX IF NOT EXISTS idx_login_attempts_handle ON login_attempts (handle_attempted COLLATE NOCASE, at);
   CREATE INDEX IF NOT EXISTS idx_users_registered_ip ON users (registered_ip, created_at);
+  CREATE INDEX IF NOT EXISTS idx_posts_thread ON posts (board_id, thread_id);
 `);
 
 export interface UserRecord {
@@ -209,6 +232,7 @@ export interface UserRecord {
   registered_ip: string | null;
   email: string | null;
   colour: number; // 1 = colour on (default), 0 = off
+  editor: number; // 0 = line editor (default), 1 = full-screen editor
 }
 
 export interface Board {
@@ -225,6 +249,8 @@ export interface Post {
   subject: string;
   body: string;
   created_at: string;
+  parent_id: number | null; // the post this one answers (null for a new topic)
+  thread_id: number; // the id of the thread's first post
   author_handle: string; // joined in, not a real column
 }
 
@@ -732,6 +758,11 @@ export function setColour(userId: number, on: boolean): boolean {
   return db.prepare("UPDATE users SET colour = ? WHERE id = ?").run(on ? 1 : 0, userId).changes === 1;
 }
 
+/** Saves a member's editor choice (1.1): true = full-screen editor, false = line editor. */
+export function setEditor(userId: number, fullScreen: boolean): boolean {
+  return db.prepare("UPDATE users SET editor = ? WHERE id = ?").run(fullScreen ? 1 : 0, userId).changes === 1;
+}
+
 export function addCredits(userId: number, amount: number): void {
   db.prepare("UPDATE users SET credits = credits + ? WHERE id = ?").run(amount, userId);
 }
@@ -754,6 +785,65 @@ export function listBoardsForLevel(level: number): Board[] {
   return db
     .prepare("SELECT * FROM boards WHERE read_level <= ? ORDER BY id")
     .all(level) as Board[];
+}
+
+// ---- new-scan and last callers ----
+
+/** New posts per board since `since` (a UTC "YYYY-MM-DD HH:MM:SS" stamp, the same
+ *  format every timestamp here uses). Only boards the member's level may read, and
+ *  never their own posts. Boards with nothing new are not returned. */
+export function countNewPostsByBoard(
+  level: number,
+  userId: number,
+  since: string
+): Array<{ board_id: number; name: string; n: number }> {
+  return db
+    .prepare(
+      `SELECT boards.id AS board_id, boards.name AS name, COUNT(*) AS n
+       FROM posts JOIN boards ON boards.id = posts.board_id
+       WHERE boards.read_level <= ? AND posts.author_id != ? AND posts.created_at > ?
+       GROUP BY boards.id ORDER BY boards.id`
+    )
+    .all(level, userId, since) as Array<{ board_id: number; name: string; n: number }>;
+}
+
+/** New files per catalogue since `since`, with the same rules as the board count. */
+export function countNewFilesByCatalog(
+  level: number,
+  userId: number,
+  since: string
+): Array<{ catalog_id: number; name: string; n: number }> {
+  return db
+    .prepare(
+      `SELECT catalogs.id AS catalog_id, catalogs.name AS name, COUNT(*) AS n
+       FROM files JOIN catalogs ON catalogs.id = files.catalog_id
+       WHERE catalogs.read_level <= ? AND files.uploader_id != ? AND files.uploaded_at > ?
+       GROUP BY catalogs.id ORDER BY catalogs.id`
+    )
+    .all(level, userId, since) as Array<{ catalog_id: number; name: string; n: number }>;
+}
+
+/** One entry in the last-callers list: a handle and when it last logged in. */
+export interface LastCaller {
+  handle: string;
+  at: string;
+}
+
+/** The most recent callers, one line per member (their latest successful login),
+ *  newest first, excluding `excludeUserId` (the person asking). Derived from
+ *  login_attempts, so it only reaches back as far as that table is kept (30 days,
+ *  see retention.ts), and it selects NO ip column. Erased accounts (deleted_<id>)
+ *  are hidden, and so are sysop-level accounts (the sysop's comings and goings are
+ *  not for show). The handle shown is the member's CURRENT one. */
+export function listLastCallers(limit: number, excludeUserId: number): LastCaller[] {
+  return db
+    .prepare(
+      `SELECT u.handle AS handle, MAX(la.at) AS at
+       FROM login_attempts la JOIN users u ON u.handle = la.handle_attempted COLLATE NOCASE
+       WHERE la.success = 1 AND u.id != ? AND u.security_level < ? AND u.handle NOT LIKE 'deleted\\_%' ESCAPE '\\'
+       GROUP BY u.id ORDER BY at DESC LIMIT ?`
+    )
+    .all(excludeUserId, SYSOP_LEVEL_THRESHOLD, limit) as LastCaller[];
 }
 
 export function getBoardById(id: number): Board | undefined {
@@ -785,13 +875,30 @@ export function createPost(
   boardId: number,
   authorId: number,
   subject: string,
-  body: string
+  body: string,
+  parentId: number | null = null
 ): Post {
-  const info = db
-    .prepare("INSERT INTO posts (board_id, author_id, subject, body) VALUES (?, ?, ?, ?)")
-    .run(boardId, authorId, subject, body);
+  // A reply joins its parent's thread, but only if the parent is on the same board; anything else
+  // starts a new topic.
+  const parent = parentId
+    ? (db.prepare("SELECT id, board_id, thread_id FROM posts WHERE id = ?").get(parentId) as
+        | { id: number; board_id: number; thread_id: number }
+        | undefined)
+    : undefined;
+  const valid = parent && parent.board_id === boardId ? parent : undefined;
+  const insert = db.transaction((): number => {
+    const info = db
+      .prepare(
+        "INSERT INTO posts (board_id, author_id, subject, body, parent_id, thread_id) VALUES (?, ?, ?, ?, ?, ?)"
+      )
+      .run(boardId, authorId, subject, body, valid ? valid.id : null, valid ? valid.thread_id : null);
+    const id = info.lastInsertRowid as number;
+    if (!valid) db.prepare("UPDATE posts SET thread_id = id WHERE id = ?").run(id);
+    return id;
+  });
+  const id = insert();
   addCredits(authorId, CREDITS_PER_POST);
-  return getPostById(info.lastInsertRowid as number)!;
+  return getPostById(id)!;
 }
 
 // ---- private messages ----

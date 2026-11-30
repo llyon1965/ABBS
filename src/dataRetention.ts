@@ -191,6 +191,18 @@ export function eraseAccount(db: Database.Database, handle: string, options: Era
       );
     }
 
+    // ---- Emberhold ----
+    if (hasTable(db, "ember_heroes")) record("Emberhold hero deleted", del("ember_heroes", "user_id = ?", id));
+    if (hasTable(db, "ember_slayings")) record("Emberhold Wyrm-slaying records deleted", del("ember_slayings", "user_id = ?", id));
+    if (hasTable(db, "ember_notices")) record("Emberhold notices deleted", del("ember_notices", "user_id = ?", id));
+    if (hasTable(db, "ember_attacks")) record("Emberhold ambush records deleted", del("ember_attacks", "attacker_id = ? OR defender_id = ?", id, id));
+    if (hasTable(db, "ember_news")) {
+      record(
+        "Emberhold news lines: handle replaced",
+        db.prepare("UPDATE ember_news SET text = REPLACE(text, ?, ?) WHERE instr(text, ?) > 0").run(oldHandle, newHandle, oldHandle).changes
+      );
+    }
+
     // ---- champions' names, written as text ----
     if (hasTable(db, "game_champions")) {
       record(

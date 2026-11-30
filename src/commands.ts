@@ -304,6 +304,13 @@ export const MAIN_MENU_COMMANDS: MainMenuCommand[] = [
     implemented: true,
   },
   {
+    key: "K",
+    label: "Last callers",
+    minLevel: 1,
+    description: "See who has called recently and when (the last 30 days at most).",
+    implemented: true,
+  },
+  {
     key: "L",
     label: "List members",
     minLevel: 1,
