@@ -5,7 +5,7 @@ Nick Smith. It runs as a Node.js server with a terminal in the web page, and kee
 original: 80-column text screens in the C128's colours, message boards, file areas, private messages
 and 47 games.
 
-Version 1.3.0. Written in TypeScript (Node 22, Express, ws, SQLite via better-sqlite3); the terminal is
+Version 1.3.10. Written in TypeScript (Node 22, Express, ws, SQLite via better-sqlite3); the terminal is
 xterm.js, served from the same server.
 
 ## What it has
@@ -39,12 +39,20 @@ change it at once.
 Useful commands: `npm run check-all` (all the self-checks and the TypeScript compiler),
 `npm run build` (compile to `dist/`), `npm start` (run the compiled server).
 
+This works the same on Linux, macOS and Windows (Node.js 22; the database module ships ready-made
+files for each, so no compiler is needed).
+
 ## Putting it on a server
 
-`DEPLOY-NGINX.md` is the runbook for Debian with nginx in front (HTTPS, WebSocket, backups, firewall).
-It describes one real installation; replace the names, addresses and paths with your own.
+**Linux.** `DEPLOY-NGINX.md` is the runbook for Debian with nginx in front (HTTPS, WebSocket, backups,
+firewall). It describes one real installation; replace the names, addresses and paths with your own.
 `debian/` has the systemd units, example settings, backup scripts and a read-only
 `check-setup.sh` that reports whether a server is set up as the runbook describes.
+
+**Windows.** `windows/DEPLOY-WINDOWS.md` is the matching runbook: the BBS as a scheduled task running as
+a restricted account, Caddy for HTTPS, Windows Firewall rules, nightly backups, and a read-only
+`windows/check-setup.ps1`. The program itself is developed on Windows, but these server steps have not
+been tested on a Windows server by the author; the runbook says so and tells you what to check.
 
 ## Licence, credits and rights
 

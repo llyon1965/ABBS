@@ -1,0 +1,9 @@
+# Caddy (https://caddyserver.com) as the HTTPS front door for the BBS on Windows.
+# Caddy gets and renews the certificate by itself and passes WebSocket traffic through with no extra setting.
+# Replace the name with your own; it must point at this machine (DNS, and ports 80 and 443 forwarded to it).
+# Save as Caddyfile next to caddy.exe and run:  caddy run --config Caddyfile
+# (see DEPLOY-WINDOWS.md for starting it automatically)
+
+bbs.example.com {
+    reverse_proxy 127.0.0.1:3100
+}
