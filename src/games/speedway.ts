@@ -269,6 +269,9 @@ export async function run(io: GameIO): Promise<void> {
     }
     if (g === laps + 1) {
       stats(g);
+      // A full race finished: its overall average speed goes on the high scores.
+      const hours = lapHours.reduce((a, b) => a + b, 0);
+      if (hours > 0) io.reportScore("speedway", laps / hours);
       return;
     }
 

@@ -33,7 +33,17 @@ const STARTING_CREDITS = 100;
 const WIN_CHANCE = 0.48;
 const CAP = 9999;
 
+/** Runs the game and, when the visit ends, reports the most Credits held (only if it beat the starting stake). */
 export async function run(io: GameIO): Promise<void> {
+  const peak = { credits: STARTING_CREDITS };
+  try {
+    await play(io, peak);
+  } finally {
+    if (peak.credits > STARTING_CREDITS) io.reportScore("double", peak.credits);
+  }
+}
+
+async function play(io: GameIO, peak: { credits: number }): Promise<void> {
   io.println();
   io.println("You bet an amount of Credits on a spin of");
   io.println("the wheel at EVEN MONEY: win and you gain");
@@ -69,6 +79,7 @@ export async function run(io: GameIO): Promise<void> {
     io.println();
     if (Math.random() < WIN_CHANCE) {
       credits = Math.min(CAP, credits + bet);
+      peak.credits = Math.max(peak.credits, credits);
       io.println(paint(ROLE.good, `Winner! You won ${bet} Credits...`));
     } else {
       credits -= bet;

@@ -35,7 +35,17 @@ const rand = (n: number): number => Math.floor(Math.random() * n);
 const die = (): number => 1 + rand(6);
 const dollars = (n: number): string => String(Number(n.toFixed(2)));
 
+/** Runs the game and, when the visit ends, reports the biggest running total ahead (at least $1). */
 export async function run(io: GameIO): Promise<void> {
+  const peak = { total: 0 };
+  try {
+    await play(io, peak);
+  } finally {
+    if (peak.total >= 1) io.reportScore("craps", peak.total);
+  }
+}
+
+async function play(io: GameIO, peak: { total: number }): Promise<void> {
   io.println();
   io.println("2,3,12 are losers");
   io.println("4,5,6,7,9,10 points");
@@ -98,6 +108,7 @@ export async function run(io: GameIO): Promise<void> {
       }
     }
     total += change;
+    peak.total = Math.max(peak.total, total);
 
     io.println();
     io.println("If you want to play again enter 5");

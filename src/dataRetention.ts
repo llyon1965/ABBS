@@ -192,6 +192,7 @@ export function eraseAccount(db: Database.Database, handle: string, options: Era
     }
 
     // ---- Emberhold ----
+    if (hasTable(db, "high_scores")) record("High scores deleted", del("high_scores", "user_id = ?", id));
     if (hasTable(db, "ember_heroes")) record("Emberhold hero deleted", del("ember_heroes", "user_id = ?", id));
     if (hasTable(db, "ember_slayings")) record("Emberhold Wyrm-slaying records deleted", del("ember_slayings", "user_id = ?", id));
     if (hasTable(db, "ember_notices")) record("Emberhold notices deleted", del("ember_notices", "user_id = ?", id));

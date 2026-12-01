@@ -5,7 +5,7 @@ Nick Smith. It runs as a Node.js server with a terminal in the web page, and kee
 original: 80-column text screens in the C128's colours, message boards, file areas, private messages
 and 47 games.
 
-Version 1.2.0. Written in TypeScript (Node 22, Express, ws, SQLite via better-sqlite3); the terminal is
+Version 1.3.0. Written in TypeScript (Node 22, Express, ws, SQLite via better-sqlite3); the terminal is
 xterm.js, served from the same server.
 
 ## What it has
@@ -13,6 +13,8 @@ xterm.js, served from the same server.
 - Member accounts, message boards with threaded replies and optional quoting, private messages, file
   areas with one-time upload and download links, a "new since your last visit" scan, a last-callers
   list, and a choice of line editor or full-screen editor for writing messages.
+- A two-column main menu and a high-scores table (`W`): each member's best result in seven of the
+  games, plus the Emberhold heroes and quickest Wyrm-slayings.
 - 47 games, rebuilt from the originals' rules (see `PROVENANCE.md` for where each came from), plus
   two new games made for this port: Quadrant Conflict (space trading) and Emberhold (a shared fantasy
   world with fights, shops, player ambushes and a final boss). Emberhold can be extended with

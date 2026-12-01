@@ -27,6 +27,8 @@ import { BASE_PATH } from "./config";
 import { createDownloadToken, createUploadToken } from "./fileTokens";
 import { GameIO } from "./games/engine";
 import { GAMES } from "./games/index";
+import { BOARDS, boardFor, createScores, formatScore, ScoreStore } from "./scores";
+import { createStore as createEmberStore, EmberStore } from "./ember/store";
 import { FullScreenEditor, EDITOR_LINE_LEN } from "./editor";
 import { orderThreads, quoteText, replySubject } from "./threads";
 import { frame, loginScreen, paint, ROLE, rule, stripSgr } from "./screen";
@@ -44,6 +46,7 @@ import {
   updateLastLogin,
   getUserById,
   getSysopUser,
+  getDb,
   listBoardsForLevel,
   countNewPostsByBoard,
   countNewFilesByCatalog,
@@ -109,6 +112,7 @@ type SessionMode =
   | "catalog_view"
   | "catalog_post_description"
   | "games_menu"
+  | "scores_menu"
   | "game"
   | "editor";
 
@@ -339,6 +343,7 @@ export class Session implements ChatParticipant {
       case "catalogs_menu":
       case "catalog_view":
       case "games_menu":
+      case "scores_menu":
         return LIMITS.LINE_SHORT;
       case "register_realname":
         return LIMITS.LINE_REALNAME;
@@ -511,6 +516,9 @@ export class Session implements ChatParticipant {
         return;
       case "games_menu":
         this.submitGamesMenu();
+        return;
+      case "scores_menu":
+        this.submitScoresMenu();
         return;
       case "game":
         this.currentGameIO?.submitLine(this.lineBuffer);
@@ -857,9 +865,20 @@ export class Session implements ChatParticipant {
 
   private showMainMenuVerbose(): void {
     this.send("\r\n" + this.head("MAIN MENU") + "\r\n\r\n");
-    for (const cmd of MAIN_MENU_COMMANDS) {
+    // Two columns, listed DOWN the columns (first half on the left, second half on the right), each cell
+    // 40 columns wide. Padding is worked out from the plain text so the colour codes cannot throw it off.
+    const CELL = 40;
+    const cell = (cmd: (typeof MAIN_MENU_COMMANDS)[number] | undefined): string => {
+      if (!cmd) return "";
       const locked = this.securityLevel < cmd.minLevel ? "  [locked]" : "";
-      this.send(`  ${paint(ROLE.key, cmd.key)}  ${cmd.label}${paint(ROLE.dim, locked)}\r\n`);
+      const plainLen = 2 + 1 + 2 + cmd.label.length + locked.length;
+      return `  ${paint(ROLE.key, cmd.key)}  ${cmd.label}${paint(ROLE.dim, locked)}` + " ".repeat(Math.max(1, CELL - plainLen));
+    };
+    const rows = Math.ceil(MAIN_MENU_COMMANDS.length / 2);
+    for (let r = 0; r < rows; r++) {
+      const left = cell(MAIN_MENU_COMMANDS[r]);
+      const right = cell(MAIN_MENU_COMMANDS[r + rows]);
+      this.send((right ? left + right : left.trimEnd()) + "\r\n");
     }
   }
 
@@ -1037,6 +1056,12 @@ export class Session implements ChatParticipant {
       this.verboseMenu = !this.verboseMenu;
       this.send(`Menu display set to ${this.verboseMenu ? "verbose" : "compact"}.\r\n`);
       this.showMainMenu();
+      return;
+    }
+
+    if (cmd.key === "W") {
+      this.mode = "scores_menu";
+      this.showScoresMenu();
       return;
     }
 
@@ -1815,7 +1840,7 @@ export class Session implements ChatParticipant {
    * should not be able to take down a session.
    */
   private startGame(descriptor: (typeof GAMES)[number]): void {
-    const io = new GameIO((text) => this.send(text), this.handle);
+    const io = new GameIO((text) => this.send(text), this.handle, (key, value) => this.recordGameScore(key, value));
     this.currentGameIO = io;
     this.mode = "game";
     this.resetBuffer();
@@ -1831,6 +1856,125 @@ export class Session implements ChatParticipant {
         this.mode = "games_menu";
         this.showGamesMenu();
       });
+  }
+
+  // ---- high scores ("W") ----
+
+  private scoreStore?: ScoreStore;
+  private emberStore?: EmberStore;
+
+  private scores(): ScoreStore {
+    return (this.scoreStore ??= createScores(getDb()));
+  }
+
+  /** Called by a game (through GameIO.reportScore) with its result. Records it for the logged-in member and
+   *  returns a one-line note when it is a new personal best, otherwise null. */
+  private recordGameScore(key: string, value: number): string | null {
+    if (!this.user) return null;
+    const board = boardFor(key);
+    if (!board) return null;
+    const r = this.scores().record(this.user.id, key, value);
+    if (!r.ok || !r.improved) return null;
+    const shown = formatScore(board, r.score);
+    return (
+      "\r\n" +
+      paint(
+        ROLE.good,
+        r.first
+          ? `*** Your first ${board.game} high score: ${shown} (rank ${r.rank}) - see W on the main menu ***`
+          : `*** New personal best: ${shown} (rank ${r.rank}) ***`
+      )
+    );
+  }
+
+  private promptScoresMenu(): void {
+    this.promptPlain("\r\nEnter a number for a game's top 10, E for Emberhold, or Q to return: ");
+  }
+
+  /** The overview: one line per game with the best result and who holds it. */
+  private showScoresMenu(): void {
+    this.send("\r\n" + this.head("HIGH SCORES") + "\r\n\r\n");
+    BOARDS.forEach((b, i) => {
+      const best = this.scores().top(b.key, 1)[0];
+      const num = `${String(i + 1).padStart(2)}) `;
+      const label = `${b.game.padEnd(18)} ${b.measure.padEnd(24)} `;
+      if (!best) {
+        this.send(`  ${paint(ROLE.key, num)}${label}${paint(ROLE.dim, "no scores yet")}\r\n`);
+      } else {
+        const score = formatScore(b, best.score).padStart(9);
+        this.send(`  ${paint(ROLE.key, num)}${label}${score}  ${sanitizeForDisplay(best.handle)}\r\n`);
+      }
+    });
+    this.send(`  ${paint(ROLE.key, " E) ")}${"Emberhold".padEnd(18)} ${"Heroes and Wyrm-slayers".padEnd(24)}\r\n`);
+    this.promptScoresMenu();
+  }
+
+  private showBoardTop(index: number): void {
+    const b = BOARDS[index];
+    this.send("\r\n" + this.head(`HIGH SCORES - ${b.game}`) + "\r\n\r\n");
+    this.send(`${b.measure} (${b.higherIsBetter ? "highest" : "lowest"} is best)\r\n\r\n`);
+    const rows = this.scores().top(b.key, 10);
+    if (rows.length === 0) {
+      this.send("(no scores yet - be the first!)\r\n");
+    } else {
+      rows.forEach((r, i) => {
+        const mine = this.user && r.userId === this.user.id ? "  <- you" : "";
+        this.send(
+          `${String(i + 1).padStart(3)}.  ${sanitizeForDisplay(r.handle).padEnd(18)}${formatScore(b, r.score).padStart(11)}   ${r.achievedAt.slice(0, 10)}${paint(ROLE.dim, mine)}\r\n`
+        );
+      });
+    }
+  }
+
+  private showEmberStandings(): void {
+    const store = (this.emberStore ??= createEmberStore(getDb()));
+    this.send("\r\n" + this.head("HIGH SCORES - Emberhold") + "\r\n\r\n");
+    const heroes = store.heroList(10);
+    this.send("Strongest heroes\r\n\r\n");
+    if (heroes.length === 0) {
+      this.send("(no heroes yet)\r\n");
+    } else {
+      heroes.forEach((h, i) => {
+        const slays = h.slays > 0 ? `  Wyrm slain x${h.slays}` : "";
+        this.send(
+          `${String(i + 1).padStart(3)}.  ${sanitizeForDisplay(h.handle).padEnd(18)}level ${String(h.level).padStart(2)}  ${String(h.calling).padEnd(10)}${slays}\r\n`
+        );
+      });
+    }
+    const slayers = store.slayers(5);
+    this.send("\r\nQuickest Wyrm-slayings\r\n\r\n");
+    if (slayers.length === 0) {
+      this.send("(the Wyrm has not been slain yet)\r\n");
+    } else {
+      slayers.forEach((s, i) => {
+        this.send(
+          `${String(i + 1).padStart(3)}.  ${sanitizeForDisplay(s.handle).padEnd(18)}${String(s.days).padStart(4)} day${s.days === 1 ? "" : "s"}\r\n`
+        );
+      });
+    }
+  }
+
+  private submitScoresMenu(): void {
+    const input = this.lineBuffer.trim().toUpperCase();
+
+    if (input === "" || input === "Q" || input === "QUIT") {
+      this.mode = "menu";
+      this.showMainMenu();
+      return;
+    }
+    if (input === "E") {
+      this.showEmberStandings();
+      this.promptScoresMenu();
+      return;
+    }
+    const n = /^\d{1,2}$/.test(input) ? parseInt(input, 10) : 0;
+    if (n < 1 || n > BOARDS.length) {
+      this.send("\r\nInvalid selection.\r\n");
+      this.promptScoresMenu();
+      return;
+    }
+    this.showBoardTop(n - 1);
+    this.promptScoresMenu();
   }
 
   // ---- private messages ----

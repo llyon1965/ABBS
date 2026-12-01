@@ -1229,6 +1229,117 @@ const MIN = 60 * SEC;
   }
 }
 
+// -------------------------------------------------------------- high scores (W) and the two-column main menu
+{
+  const sc = require("./scores") as typeof import("./scores");
+  const Database = require("better-sqlite3") as typeof import("better-sqlite3");
+  const dr = require("./dataRetention") as typeof import("./dataRetention");
+  const gamesDir = path.join(__dirname, "games");
+  const gameSources = fs.readdirSync(gamesDir).filter((f) => f.endsWith(".ts")).map((f) => fs.readFileSync(path.join(gamesDir, f), "utf8"));
+
+  check("scores: board keys are unique and sane, and every board is reported by a game (so none is a dead entry)",
+    new Set(sc.BOARDS.map((b) => b.key)).size === sc.BOARDS.length &&
+      sc.BOARDS.every((b) => /^[a-z]{3,12}$/.test(b.key) && b.decimals >= 0 && b.decimals <= 3 && b.max > 0 && b.game.length <= 18 && b.measure.length <= 24) &&
+      sc.BOARDS.every((b) => gameSources.some((src) => src.includes(`reportScore("${b.key}"`))));
+  check("scores: numbers are shown with separators, fixed decimals and the unit",
+    sc.formatScore(sc.boardFor("slot")!, 12345) === "12,345" && sc.formatScore(sc.boardFor("speedway")!, 1234.5) === "1,234.5 MPH" &&
+      sc.formatScore(sc.boardFor("lunar")!, 0.372) === "0.37 MPH" && sc.formatScore(sc.boardFor("darts")!, 9) === "9");
+
+  const db = new Database(":memory:");
+  db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, handle TEXT NOT NULL, security_level INTEGER NOT NULL DEFAULT 1, password_hash TEXT, real_name TEXT, email TEXT, registered_ip TEXT, credits INTEGER DEFAULT 0, last_login_at TEXT);" +
+    "CREATE TABLE login_attempts (handle_attempted TEXT); CREATE TABLE private_messages (from_user_id INTEGER, to_user_id INTEGER, created_at TEXT); CREATE TABLE posts (author_id INTEGER);" +
+    "INSERT INTO users (id, handle) VALUES (1, 'Alice'), (2, 'Bob'), (3, 'Cara');");
+  const st = sc.createScores(db);
+
+  check("scores: a first result is recorded as rank 1; a worse one never replaces the best; a better one does", (() => {
+    const a = st.record(1, "slot", 300);
+    const b = st.record(1, "slot", 150);
+    const c = st.record(1, "slot", 420);
+    return a.ok && a.improved && a.first && a.rank === 1 && b.ok && !b.improved && b.score === 300 && c.ok && c.improved && !c.first && c.score === 420 &&
+      st.top("slot", 10).length === 1 && st.top("slot", 10)[0].score === 420;
+  })());
+  check("scores: for a lower-is-better board the smaller number wins, and ranks count correctly", (() => {
+    st.record(1, "darts", 12);
+    const better = st.record(1, "darts", 9);
+    const worse = st.record(1, "darts", 15);
+    const bob = st.record(2, "darts", 10);
+    const cara = st.record(3, "darts", 7);
+    const top = st.top("darts", 10).map((r) => `${r.handle}:${r.score}`).join(",");
+    return better.ok && better.improved && worse.ok && !worse.improved && worse.score === 9 && bob.ok && bob.rank === 2 && cara.ok && cara.rank === 1 && top === "Cara:7,Alice:9,Bob:10";
+  })());
+  check("scores: bad input is refused (unknown board, NaN, infinity, negative, over the board's limit, bad member id)",
+    !st.record(1, "nosuch", 5).ok && !st.record(1, "slot", NaN).ok && !st.record(1, "slot", Infinity).ok && !st.record(1, "slot", -1).ok &&
+      !st.record(1, "slot", 10000).ok && !st.record(1, "lunar", 11).ok && !st.record(0, "slot", 5).ok && !st.record(1.5, "slot", 5).ok &&
+      !st.record(1, "slot", "7" as unknown as number).ok);
+  check("scores: values are rounded to the board's decimals before comparing (1.234 and 1.23 are the same softest landing)", (() => {
+    const a = st.record(2, "lunar", 1.234);
+    const b = st.record(2, "lunar", 1.231);
+    return a.ok && a.score === 1.23 && b.ok && !b.improved;
+  })());
+  check("scores: ties go to whoever got there first; the list is capped and a member appears once per board", (() => {
+    db.prepare("UPDATE high_scores SET achieved_at = '2026-01-01 00:00:00' WHERE board = 'darts' AND user_id = 3").run();
+    st.record(1, "hammurabi", 10.5);
+    st.record(2, "hammurabi", 10.5);
+    db.prepare("UPDATE high_scores SET achieved_at = '2026-01-02 00:00:00' WHERE board = 'hammurabi' AND user_id = 1").run();
+    db.prepare("UPDATE high_scores SET achieved_at = '2026-01-01 00:00:00' WHERE board = 'hammurabi' AND user_id = 2").run();
+    const top = st.top("hammurabi", 10).map((r) => r.handle).join(",");
+    return top === "Bob,Alice" && st.top("hammurabi", 1).length === 1 && st.top("hammurabi", 0).length === 1 && st.top("nosuch", 5).length === 0;
+  })());
+  check("scores: a renamed member keeps their score under the new handle", (() => {
+    db.prepare("UPDATE users SET handle = 'Alicia' WHERE id = 1").run();
+    const found = st.top("slot", 10).some((r) => r.handle === "Alicia" && r.score === 420);
+    db.prepare("UPDATE users SET handle = 'Alice' WHERE id = 1").run();
+    return found;
+  })());
+  check("scores: erasing an account deletes its scores (a dry run changes nothing) and an erased member never shows", (() => {
+    const n = () => (db.prepare("SELECT COUNT(*) AS c FROM high_scores WHERE user_id = 3").get() as { c: number }).c;
+    const before = n();
+    const dry = dr.eraseAccount(db, "Cara", { deletePosts: false, dryRun: true });
+    const mid = n();
+    const real = dr.eraseAccount(db, "Cara", { deletePosts: false, dryRun: false });
+    return before > 0 && dry.ok && mid === before && real.ok && n() === 0 && !st.top("darts", 10).some((r) => r.handle === "Cara" || r.handle.startsWith("deleted_"));
+  })());
+  check("scores: eraseUser removes only that member's rows", (() => {
+    st.record(1, "craps", 50);
+    st.record(2, "craps", 60);
+    const gone = st.eraseUser(1);
+    return gone >= 1 && st.top("craps", 10).length === 1 && st.top("craps", 10)[0].handle === "Bob";
+  })());
+
+  // The pieces that carry a result from a game to the table.
+  {
+    const engine = fs.readFileSync(path.join(gamesDir, "engine.ts"), "utf8");
+    const session = fs.readFileSync(path.join(__dirname, "session.ts"), "utf8");
+    check("scores: games reach the table only through GameIO.reportScore (which never throws); the session records for the logged-in member only",
+      /reportScore\(key: string, value: number\): void/.test(engine) && /try \{[\s\S]*scoreSink\?\.\(key, value\)[\s\S]*\} catch/.test(engine) &&
+        session.includes("recordGameScore(key, value)") && /if \(!this\.user\) return null;\s*\n\s*const board = boardFor\(key\)/.test(session) &&
+        !gameSources.some((src) => /high_scores|createScores/.test(src.replace(/\/\/.*$/gm, ""))));
+    const w = MAIN_MENU_COMMANDS.find((c) => c.key === "W");
+    check("scores: the main menu has W - High scores (level 1, implemented) and keys stay unique",
+      !!w && w.minLevel === 1 && w.implemented && w.label === "High scores" && new Set(MAIN_MENU_COMMANDS.map((c) => c.key)).size === MAIN_MENU_COMMANDS.length);
+    check("scores: the score lines fit 80 columns for the longest board and a 16-character handle", (() => {
+      let worst = 0;
+      for (const b of sc.BOARDS) {
+        const line = `  ${" 1) "}${b.game.padEnd(18)} ${b.measure.padEnd(24)} ${sc.formatScore(b, b.max).padStart(9)}  ${"A".repeat(16)}`;
+        worst = Math.max(worst, line.length);
+      }
+      return worst <= 80;
+    })());
+  }
+
+  // Main menu in two columns: listed down the columns, every row inside 80 columns even when every command is locked.
+  {
+    const n = MAIN_MENU_COMMANDS.length;
+    const rows = Math.ceil(n / 2);
+    const widthOf = (i: number) => (i < n ? 5 + MAIN_MENU_COMMANDS[i].label.length + "  [locked]".length : 0);
+    let ok = true;
+    for (let r = 0; r < rows; r++) ok = ok && widthOf(r) <= 40 && 40 + widthOf(r + rows) <= 80;
+    const session = fs.readFileSync(path.join(__dirname, "session.ts"), "utf8");
+    check("main menu: two columns listed down the columns, 40 wide each, every row fits 80 columns even with every command locked",
+      ok && session.includes("const CELL = 40;") && session.includes("MAIN_MENU_COMMANDS[r + rows]"));
+  }
+}
+
 console.log(`\n${checks} checks, ${failures} failed.`);
 if (failures > 0) process.exitCode = 1;
 else console.log("All hardening pure-logic checks passed.");

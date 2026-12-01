@@ -346,6 +346,13 @@ export const MAIN_MENU_COMMANDS: MainMenuCommand[] = [
     implemented: true,
   },
   {
+    key: "W",
+    label: "High scores",
+    minLevel: 1,
+    description: "See the best results in the games (top 10 per game) and the Emberhold standings.",
+    implemented: true,
+  },
+  {
     key: "Y",
     label: "Your status",
     minLevel: 0,

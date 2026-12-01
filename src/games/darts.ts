@@ -111,6 +111,7 @@ export async function run(io: GameIO): Promise<void> {
       io.println();
       io.println(paint(ROLE.good, "You're a winner!"));
       io.println(`You scored ${playerScore}`);
+      io.reportScore("darts", round); // throws it took (one each per round): fewer is better
       return;
     }
     if (computerScore >= TARGET_SCORE) {

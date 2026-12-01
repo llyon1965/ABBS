@@ -36,8 +36,22 @@ export class GameIO {
     /** The caller's handle, for games that address the player by name
      *  (e.g. Darts: "NAME's throw"). Handles are pattern-restricted to
      *  [A-Za-z0-9_], so it is safe to print without extra escaping. */
-    readonly playerName = "Player"
+    readonly playerName = "Player",
+    /** Where a game's result goes (the Session records it for the logged-in member and returns a one-line
+     *  note for the caller, or null for nothing to say). Absent in tests and tools. */
+    private readonly scoreSink?: (key: string, value: number) => string | null
   ) {}
+
+  /** A game calls this once with its result (the board key from scores.ts, and the number). It never throws and
+   *  never blocks: a refused or failed record is simply ignored. Any note is printed for the caller. */
+  reportScore(key: string, value: number): void {
+    try {
+      const note = this.scoreSink?.(key, value);
+      if (note) this.println(note);
+    } catch {
+      // a scoreboard problem must never break a game
+    }
+  }
 
   /** Writes text with no added newline - use for prompts and for partial
    *  output built up across multiple calls (e.g. printing stars one at a

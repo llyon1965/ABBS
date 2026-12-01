@@ -124,6 +124,8 @@ function report(io: GameIO, c: Craft): void {
     io.println(paint(ROLE.warn, "until a rescue party arrives."));
     io.println(paint(ROLE.warn, "Hope you have enough oxygen!"));
   }
+  // A real landing (10 MPH or less) goes on the high scores: the softer the better.
+  if (mph <= 10) io.reportScore("lunar", mph);
 }
 
 /** One descent. Returns false if the caller quit. */

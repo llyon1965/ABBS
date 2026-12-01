@@ -243,6 +243,8 @@ export async function run(io: GameIO): Promise<void> {
   }
   io.println();
   io.println("So long for now.");
+  // A completed term that was not a disgrace goes on the high scores (acres per person at the end).
+  if (!(averageStarvedPercent > 33 || acresPerPerson < 7)) io.reportScore("hammurabi", acresPerPerson);
 }
 
 /** The impeachment ending (lines 9415-9425), shared by the mid-game

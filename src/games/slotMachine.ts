@@ -39,7 +39,17 @@ const SYMBOLS = ["*", "-", "#"];
 
 const reel = (): number => Math.floor(Math.random() * SYMBOLS.length);
 
+/** Runs the game and, when the visit ends, reports the most Credits held (only if it beat the starting stake). */
 export async function run(io: GameIO): Promise<void> {
+  const peak = { credits: STARTING_CREDITS };
+  try {
+    await play(io, peak);
+  } finally {
+    if (peak.credits > STARTING_CREDITS) io.reportScore("slot", peak.credits);
+  }
+}
+
+async function play(io: GameIO, peak: { credits: number }): Promise<void> {
   io.println();
   io.println("These are play-money Credits: they are not");
   io.println("real money and not your BBS credits.");
@@ -87,6 +97,7 @@ export async function run(io: GameIO): Promise<void> {
       io.println();
       if (a === b && b === c) {
         credits = Math.min(CAP, credits + JACKPOT);
+        peak.credits = Math.max(peak.credits, credits);
         io.println(paint(ROLE.good, `Jackpot!, you won ${JACKPOT} Credits!`));
       } else {
         io.println(paint(ROLE.bad, "Sorry, you lost!"));
