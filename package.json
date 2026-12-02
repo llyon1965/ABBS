@@ -33,7 +33,7 @@
     "express": "^4.19.2",
     "multer": "^2.0.2",
     "obscenity": "^0.4.6",
-    "ws": "^8.17.0"
+    "ws": "^8.23.0"
   },
   "devDependencies": {
     "@types/bcryptjs": "^2.4.6",
