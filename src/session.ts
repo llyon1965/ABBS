@@ -31,7 +31,7 @@ import { BOARDS, boardFor, createScores, formatScore, ScoreStore } from "./score
 import { createStore as createEmberStore, EmberStore } from "./ember/store";
 import { FullScreenEditor, EDITOR_LINE_LEN } from "./editor";
 import { orderThreads, quoteText, replySubject } from "./threads";
-import { frame, loginScreen, paint, ROLE, rule, stripSgr } from "./screen";
+import { frame, loginScreen, paint, ROLE, rule, stripSgr, visibleWidth } from "./screen";
 import {
   findUserByHandle,
   verifyPassword,
@@ -153,6 +153,11 @@ function formatFileSize(bytes: number): string {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
+
+/** The file catalogue lists two files side by side. Each column is 40 characters wide; a cell is a 3-digit number,
+ *  ") ", then up to 34 characters of text (longer text is cut with an ellipsis; "?N" shows it in full). */
+const FILE_CELL_WIDTH = 40;
+const FILE_CELL_TEXT = 34;
 
 export class Session implements ChatParticipant {
   private ws: WebSocket;
@@ -1648,20 +1653,49 @@ export class Session implements ChatParticipant {
     if (this.filesList.length === 0) {
       this.send("(no files yet)\r\n");
     } else {
-      this.filesList.forEach((f, i) => {
-        const date = f.uploaded_at.slice(0, 10);
-        this.send(
-          `  ${i + 1}) ${sanitizeForDisplay(f.original_filename)}  ` +
-          `(${formatFileSize(f.size_bytes)}, ${f.download_count} download${f.download_count === 1 ? "" : "s"})\r\n` +
-          `      ${sanitizeForDisplay(f.description)}\r\n` +
-          `      posted by ${sanitizeForDisplay(f.uploader_handle)} on ${date}\r\n`
-        );
-      });
+      // Two columns, numbered DOWN each column (the first half of the list on the left, the rest on the right),
+      // two lines per file: its name (highlighted) and its description. Size, downloads and uploader are shown by
+      // "?N" (see submitCatalogView), as the games menu does for its descriptions.
+      const total = this.filesList.length;
+      const rows = Math.ceil(total / 2);
+      for (let r = 0; r < rows; r++) {
+        const left = this.fileCell(r);
+        const right = r + rows < total ? this.fileCell(r + rows) : null;
+        this.send(this.joinFileCells(left.name, right?.name) + "\r\n");
+        this.send(this.joinFileCells(left.desc, right?.desc) + "\r\n");
+      }
     }
 
+    this.showCatalogPrompt();
+  }
+
+  /** One file in the two-column catalogue: line 1 is its number and highlighted name, line 2 its description. */
+  private fileCell(index: number): { name: string; desc: string } {
+    const f = this.filesList[index];
+    const fit = (text: string): string => {
+      const chars = Array.from(sanitizeSingleLine(text));
+      return chars.length > FILE_CELL_TEXT ? chars.slice(0, FILE_CELL_TEXT - 1).join("") + "…" : chars.join("");
+    };
+    return {
+      name: `${String(index + 1).padStart(3)}) ${paint(ROLE.heading, fit(f.original_filename))}`,
+      desc: `     ${fit(f.description)}`,
+    };
+  }
+
+  /** Left cell padded to the column width, then the right cell (if there is one). */
+  private joinFileCells(left: string, right?: string): string {
+    if (right === undefined) return left;
+    return left + " ".repeat(Math.max(1, FILE_CELL_WIDTH - visibleWidth(left))) + right;
+  }
+
+  /** The catalog's short menu and prompt, WITHOUT the file list. Used after a download or upload link and after
+   *  a message, so a long list does not scroll the link off the screen; "L" (or entering the catalog) lists. */
+  private showCatalogPrompt(): void {
+    const catalog = this.currentCatalog!;
     const canPost = this.securityLevel >= catalog.post_level;
     this.send(
       `\r\n  #  Get a download link for file #\r\n` +
+      `  ?# Show the full name, description and details of file #\r\n` +
       `  L  Re-list files\r\n` +
       (canPost
         ? `  P  Post a file\r\n`
@@ -1695,13 +1729,13 @@ export class Session implements ChatParticipant {
           `Sorry, posting here requires security level ${catalog.post_level}. ` +
           `You are level ${this.securityLevel}.\r\n`
         );
-        this.showCatalogView();
+        this.showCatalogPrompt();
         return;
       }
       const limit = checkRate("upload", this.user!.id, this.securityLevel);
       if (!limit.ok) {
         this.send(`\r\n${limit.message}\r\n`);
-        this.showCatalogView();
+        this.showCatalogPrompt();
         return;
       }
       this.mode = "catalog_post_description";
@@ -1709,10 +1743,29 @@ export class Session implements ChatParticipant {
       return;
     }
 
+    // "?5" (or "? 5") shows file 5 in full without making a download link.
+    const info = /^\?\s*(\d+)$/.exec(input);
+    if (info) {
+      const n = parseInt(info[1], 10);
+      if (n >= 1 && n <= this.filesList.length) {
+        const f = this.filesList[n - 1];
+        this.send(
+          `\r\n  ${paint(ROLE.heading, sanitizeSingleLine(f.original_filename))}\r\n` +
+          `  ${sanitizeSingleLine(f.description)}\r\n` +
+          `  ${formatFileSize(f.size_bytes)}, ${f.download_count} download${f.download_count === 1 ? "" : "s"}, ` +
+          `posted by ${sanitizeSingleLine(f.uploader_handle)} on ${f.uploaded_at.slice(0, 10)}\r\n`
+        );
+      } else {
+        this.send("\r\nInvalid selection.\r\n");
+      }
+      this.showCatalogPrompt();
+      return;
+    }
+
     const index = parseInt(input, 10);
     if (!Number.isFinite(index) || index < 1 || index > this.filesList.length) {
       this.send("Invalid selection.\r\n");
-      this.showCatalogView();
+      this.showCatalogPrompt();
       return;
     }
 
@@ -1724,7 +1777,7 @@ export class Session implements ChatParticipant {
       `${this.origin}${BASE_PATH}/dl/${token}\r\n` +
       `(this link works once and expires in a few minutes)\r\n`
     );
-    this.showCatalogView();
+    this.showCatalogPrompt();
   }
 
   private submitCatalogPostDescription(): void {
@@ -1745,7 +1798,7 @@ export class Session implements ChatParticipant {
     if (!limit.ok) {
       this.send(`\r\n${limit.message}\r\n`);
       this.mode = "catalog_view";
-      this.showCatalogView();
+      this.showCatalogPrompt();
       return;
     }
     const token = createUploadToken(catalog.id, this.user!.id, description);
@@ -1756,7 +1809,7 @@ export class Session implements ChatParticipant {
       `uploaded, use "L" here to see it in the catalog)\r\n`
     );
     this.mode = "catalog_view";
-    this.showCatalogView();
+    this.showCatalogPrompt();
   }
 
   // ---- games ("G") ----
