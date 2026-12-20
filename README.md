@@ -22,6 +22,11 @@ xterm.js, served from the same server.
   jobs with buttons in a browser, edits the News, About and disclaimer texts, uploads and manages
   files, changes members' security levels and erases accounts (with a preview and a typed confirmation). It listens on 127.0.0.1 only, accepts only private-network addresses
   through your web server, and needs a SYSOP login. See `ADMIN.md`.
+- A member who has forgotten their password contacts the sysop outside the BBS; once the sysop has checked
+  it is really them, `node dist/passwordResetRun.js <handle> --confirm` (at the server only) sets a random
+  temporary password, shown once and never logged, and clears that member's failed logins so a locked
+  account works again. Without `--confirm` it is a dry run, and sysop accounts are refused unless
+  `--allow-sysop` is added.
 - File areas list two files side by side (highlighted name, description underneath); `?N` shows one in
   full, and the one-time download link stays on screen after it is shown.
 - A two-column main menu and a high-scores table (`W`): each member's best result in seven of the
