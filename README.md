@@ -5,7 +5,7 @@ Nick Smith. It runs as a Node.js server with a terminal in the web page, and kee
 original: 80-column text screens in the C128's colours, message boards, file areas, private messages
 and 47 games.
 
-Version 1.4.1. Written in TypeScript (Node 22, Express, ws, SQLite via better-sqlite3); the terminal is
+Version 1.5.0. Written in TypeScript (Node 22, Express, ws, SQLite via better-sqlite3); the terminal is
 xterm.js, served from the same server.
 
 ## What it has
@@ -18,6 +18,9 @@ xterm.js, served from the same server.
   hides or removes boards and file areas, with `node dist/areasRun.js` (run `node dist/areasRun.js help`
   for the commands). Nothing is deleted by accident: an area that holds posts or files can only be
   hidden, never removed, and with no categories the lists look as they always did.
+- An optional admin web page (off by default, a separate program) does the same area and category
+  jobs with buttons in a browser. It listens on 127.0.0.1 only, accepts only private-network addresses
+  through your web server, and needs a SYSOP login. See `ADMIN.md`.
 - File areas list two files side by side (highlighted name, description underneath); `?N` shows one in
   full, and the one-time download link stays on screen after it is shown.
 - A two-column main menu and a high-scores table (`W`): each member's best result in seven of the

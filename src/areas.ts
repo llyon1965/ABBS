@@ -170,6 +170,37 @@ export function report(db: Database.Database): string {
   return lines.join("\n").trimEnd();
 }
 
+/** What the admin web page shows: for each kind, its categories (in sort order) and EVERY area (hidden ones
+ *  included, with a count of posts or files) - the page does the grouping itself. */
+export interface OverviewCategory { id: number; name: string; sort_order: number }
+export interface OverviewArea {
+  id: number;
+  name: string;
+  description: string | null; // catalogues only
+  read_level: number;
+  post_level: number;
+  category_id: number | null;
+  hidden: number;
+  count: number;
+}
+export interface AreaOverview {
+  boards: { categories: OverviewCategory[]; areas: OverviewArea[] };
+  catalogs: { categories: OverviewCategory[]; areas: OverviewArea[] };
+}
+
+export function areaOverview(db: Database.Database): AreaOverview {
+  const one = (kind: AreaKind): AreaOverview["boards"] => {
+    const count = kind === "board" ? "(SELECT COUNT(*) FROM posts WHERE board_id = a.id)" : "(SELECT COUNT(*) FROM files WHERE catalog_id = a.id)";
+    const description = kind === "catalog" ? "a.description" : "NULL";
+    const areas = db
+      .prepare(`SELECT a.id, a.name, ${description} AS description, a.read_level, a.post_level, a.category_id, a.hidden, ${count} AS count FROM ${tableOf(kind)} a ORDER BY a.id`)
+      .all() as OverviewArea[];
+    const categories = db.prepare("SELECT id, name, sort_order FROM categories WHERE kind = ? ORDER BY sort_order, id").all(kind) as OverviewCategory[];
+    return { categories, areas };
+  };
+  return { boards: one("board"), catalogs: one("catalog") };
+}
+
 // ---- commands -----------------------------------------------------------------------------------------
 
 export const AREA_USAGE = [

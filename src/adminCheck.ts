@@ -1,0 +1,334 @@
+// Self-check of the admin web page (run: npm run admin-check). It starts the REAL admin app (adminApp.ts) on a
+// throwaway loopback port with its own in-memory database and its own accounts, and talks to it over real HTTP:
+// who may reach it at all, the SYSOP login and its lock-out, the session cookie, the CSRF and same-site rules,
+// what commands are accepted, that a command really changes the database (and is logged with who did it),
+// that an area holding posts is never removed, and the rules the page's own code must follow.
+
+import http from "http";
+import { AddressInfo } from "net";
+import Database from "better-sqlite3";
+import { AdminDeps, MAX_COMMANDS, createAdminApp, isPrivateAddress, parseCommands } from "./adminApp";
+import { ADMIN_CSS, ADMIN_JS, adminHtml } from "./adminUi";
+import { migrateAreaSchema } from "./areas";
+
+let checks = 0, failures = 0;
+function check(n: string, ok: boolean, d = ""): void { checks++; if (!ok) { failures++; console.log(`FAIL  ${n}${d ? "  (" + d + ")" : ""}`); } }
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Json = any;
+interface Res { status: number; headers: http.IncomingHttpHeaders; text: string; json: Json }
+
+function request(port: number, method: string, path: string, headers: Record<string, string>, body?: string): Promise<Res> {
+  return new Promise((resolve, reject) => {
+    const h = body !== undefined ? { ...headers, "content-length": String(Buffer.byteLength(body)) } : headers;
+    const req = http.request({ host: "127.0.0.1", port, method, path, headers: h }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (c: Buffer) => chunks.push(c));
+      res.on("end", () => {
+        const text = Buffer.concat(chunks).toString("utf8");
+        let json: Json = null;
+        try { json = JSON.parse(text); } catch { /* not JSON */ }
+        resolve({ status: res.statusCode ?? 0, headers: res.headers, text, json });
+      });
+    });
+    req.on("error", reject);
+    if (body !== undefined) req.write(body);
+    req.end();
+  });
+}
+
+function newDb(): Database.Database {
+  const db = new Database(":memory:");
+  db.exec(`
+    CREATE TABLE boards (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, read_level INTEGER NOT NULL DEFAULT 0, post_level INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, board_id INTEGER NOT NULL);
+    CREATE TABLE catalogs (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, description TEXT NOT NULL DEFAULT '', read_level INTEGER NOT NULL DEFAULT 0, post_level INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE files (id INTEGER PRIMARY KEY AUTOINCREMENT, catalog_id INTEGER NOT NULL);
+    CREATE TABLE system_texts (key TEXT PRIMARY KEY, body TEXT NOT NULL);
+  `);
+  db.prepare("INSERT INTO system_texts (key, body) VALUES ('news', 'Old news'), ('about', 'About text'), ('disclaimer', 'Disclaimer text')").run();
+  db.prepare("INSERT INTO boards (name) VALUES ('General')").run();
+  db.prepare("INSERT INTO boards (name) VALUES ('<img src=x onerror=alert(1)>')").run(); // id 2, will hold a post
+  db.prepare("INSERT INTO posts (board_id) VALUES (2)").run();
+  db.prepare("INSERT INTO catalogs (name, description) VALUES ('Files', 'Some files')").run();
+  migrateAreaSchema(db);
+  return db;
+}
+
+const USERS: Record<string, { id: number; handle: string; security_level: number; pw: string }> = {
+  sysop: { id: 1, handle: "SYSOP", security_level: 9, pw: "sysop-pw" },
+  tester: { id: 2, handle: "TESTER", security_level: 1, pw: "tester-pw" },
+  deputy: { id: 3, handle: "DEPUTY", security_level: 8, pw: "deputy-pw" },
+};
+
+(async () => {
+  // ---- the page's own code must follow its rules
+  check("the page script has no backtick or dollar-brace (it sits inside String.raw)", !ADMIN_JS.includes("`") && !ADMIN_JS.includes("${"));
+  check("the page script never builds HTML or runs strings as code",
+    !/innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(|new Function|setTimeout\(\s*["']/.test(ADMIN_JS));
+  check("the page script carries the CSRF token on every change and uses same-origin cookies", ADMIN_JS.includes("X-CSRF-Token") && ADMIN_JS.includes("same-origin"));
+  check("the HTML has no inline script or style, and links only its own two files",
+    !/<script(?![^>]*\bsrc=)/i.test(adminHtml("/abbsadmin")) && !/\sstyle=/i.test(adminHtml("/abbsadmin")) && !/https?:\/\//i.test(adminHtml("/abbsadmin")) && !/https?:\/\//i.test(ADMIN_JS) && !/@import|url\(/.test(ADMIN_CSS));
+  check("the base path is escaped in the HTML", adminHtml('/x"><script>').includes("&quot;&gt;&lt;script&gt;") && !adminHtml('/x"><script>').includes('"><script>'));
+
+  // ---- pure helpers
+  check("isPrivateAddress: LAN and loopback yes, public no, boundaries exact",
+    ["10.1.2.3", "127.0.0.1", "172.16.0.1", "172.31.255.255", "192.168.110.5", "::1", "fd12:3456::1", "fc00::1", "::ffff:192.168.1.5"].every(isPrivateAddress) &&
+    ["8.8.8.8", "172.15.0.1", "172.32.0.1", "192.169.0.1", "11.0.0.1", "169.254.1.1", "2001:db8::1", "fe80::1", "not-an-ip", ""].every((a) => !isPrivateAddress(a)));
+  check("parseCommands accepts only category/board/catalog commands in sane shapes",
+    parseCommands({ commands: [["board", "hide", "1"], ["category", "add", "board", "X"], ["catalog", "show", "2"]] })?.length === 3 &&
+    parseCommands({ commands: [["list"]] }) === null &&
+    parseCommands({ commands: [["board"]] }) === null &&
+    parseCommands({ commands: [["rm", "-rf", "/"]] }) === null &&
+    parseCommands({ commands: [["node", "x"]] }) === null &&
+    parseCommands({ commands: [] }) === null &&
+    parseCommands({ commands: Array.from({ length: MAX_COMMANDS + 1 }, () => ["board", "hide", "1"]) }) === null &&
+    parseCommands({ commands: Array.from({ length: MAX_COMMANDS }, () => ["board", "hide", "1"]) }) !== null &&
+    parseCommands({ commands: [["board", "hide", 1]] }) === null &&
+    parseCommands({ commands: [["board", "x".repeat(201)]] }) === null &&
+    parseCommands({ commands: [Array.from({ length: 13 }, () => "board")] }) === null &&
+    parseCommands({ commands: "board hide 1" }) === null &&
+    parseCommands(null) === null && parseCommands("x") === null && parseCommands({}) === null);
+
+  // ---- the real app on a real port
+  const db = newDb();
+  const clock = { t: Date.parse("2026-12-20T12:00:00Z") };
+  const logs: string[] = [];
+  const warns: string[] = [];
+  const attempts: Array<{ handle: string; ok: boolean; ip: string }> = [];
+  const deps: AdminDeps = {
+    db,
+    findUser: (h) => Object.values(USERS).find((u) => u.handle.toLowerCase() === h.toLowerCase()),
+    verifyPassword: (u, p) => USERS[u.handle.toLowerCase()].pw === p,
+    isLoginBlocked: (_h, ip) => attempts.filter((a) => a.ip === ip && !a.ok).length >= 4,
+    recordLoginAttempt: (handle, ok, ip) => { attempts.push({ handle, ok, ip }); },
+    writeLog: (l) => { logs.push(l); },
+    warn: (m) => { warns.push(m); },
+    now: () => clock.t,
+    version: "9.9.9",
+  };
+  const app = createAdminApp(deps, { basePath: "/abbsadmin" });
+  const server = http.createServer(app);
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const port = (server.address() as AddressInfo).port;
+  const B = "/abbsadmin";
+  const LAN = "192.168.110.50";
+  const get = (path: string, extra: Record<string, string> = {}) => request(port, "GET", path, { "x-forwarded-for": LAN, ...extra });
+  const post = (path: string, body: unknown, extra: Record<string, string> = {}) =>
+    request(port, "POST", path, { "x-forwarded-for": LAN, "content-type": "application/json", ...extra }, typeof body === "string" ? body : JSON.stringify(body));
+  async function login(handle: string, password: string, extra: Record<string, string> = {}) {
+    const res = await post(B + "/api/login", { handle, password }, extra);
+    const cookie = (res.headers["set-cookie"]?.[0] ?? "").split(";")[0];
+    return { res, cookie, csrf: (res.json?.csrf as string) ?? "" };
+  }
+  const auth = (s: { cookie: string; csrf: string }) => ({ cookie: s.cookie, "x-csrf-token": s.csrf });
+  const cmd = (s: { cookie: string; csrf: string }, commands: string[][], extra: Record<string, string> = {}) =>
+    post(B + "/api/commands", { commands }, { ...auth(s), ...extra });
+
+  // ---- who may reach it at all
+  const noXff = await request(port, "GET", B + "/", {});
+  check("a request with no X-Forwarded-For is refused (the proxy is not set up) and the operator is told", noXff.status === 400 && warns.length === 1 && warns[0].includes("PROXY"));
+  await request(port, "GET", B + "/", {});
+  check("...but the warning is not repeated within a minute", warns.length === 1);
+  clock.t += 61_000;
+  await request(port, "GET", B + "/", {});
+  check("...and comes again after a minute", warns.length === 2);
+  check("a public address is refused", (await get(B + "/", { "x-forwarded-for": "8.8.8.8" })).status === 403);
+  check("a visitor cannot dress up as a LAN address: only the LAST entry counts",
+    (await get(B + "/", { "x-forwarded-for": "192.168.1.5, 8.8.8.8" })).status === 403 && (await get(B + "/", { "x-forwarded-for": "8.8.8.8, 192.168.1.5" })).status === 200);
+  check("an address just outside 172.16/12 is refused, one just inside is allowed",
+    (await get(B + "/", { "x-forwarded-for": "172.32.0.1" })).status === 403 && (await get(B + "/", { "x-forwarded-for": "172.16.0.1" })).status === 200);
+  check("a garbage address is refused", (await get(B + "/", { "x-forwarded-for": "banana" })).status === 400);
+  check("IPv6 private (fd..) and IPv4-mapped LAN addresses are allowed", (await get(B + "/", { "x-forwarded-for": "fd12:3456::1" })).status === 200 && (await get(B + "/", { "x-forwarded-for": "::ffff:192.168.1.5" })).status === 200);
+  check("a refused request gets nothing but a bare word (no hint what is here)", (await get(B + "/api/state", { "x-forwarded-for": "8.8.8.8" })).text === "Forbidden");
+
+  // ---- the page and its headers
+  const page = await get(B + "/");
+  check("the page is served, with its base path and links to its script and stylesheet", page.status === 200 && page.text.includes('data-base="/abbsadmin"') && page.text.includes('src="admin.js"') && page.text.includes('href="admin.css"'));
+  const csp = String(page.headers["content-security-policy"] ?? "");
+  check("a strict Content-Security-Policy: scripts and styles only from this server, nothing inline, no framing",
+    csp.includes("script-src 'self'") && csp.includes("style-src 'self'") && csp.includes("default-src 'none'") && csp.includes("frame-ancestors 'none'") && !csp.includes("unsafe-inline") && !csp.includes("unsafe-eval"));
+  check("responses are never cached, not sniffed, not indexed, no referrer, no framing",
+    page.headers["cache-control"] === "no-store" && page.headers["x-content-type-options"] === "nosniff" && String(page.headers["x-robots-tag"]).includes("noindex") && page.headers["referrer-policy"] === "no-referrer" && page.headers["x-frame-options"] === "DENY");
+  check("the framework does not announce itself", page.headers["x-powered-by"] === undefined);
+  const js = await get(B + "/admin.js");
+  const css = await get(B + "/admin.css");
+  check("the script and the stylesheet are served with the right types", js.status === 200 && String(js.headers["content-type"]).includes("javascript") && js.text === ADMIN_JS && css.status === 200 && String(css.headers["content-type"]).includes("text/css") && css.text === ADMIN_CSS);
+  const bare = await get(B);
+  check("the bare address redirects to the address with a slash", bare.status === 302 && bare.headers.location === B + "/");
+  check("nothing exists outside the base path, and unknown paths are 404", (await get("/")).status === 404 && (await get(B + "/nothing")).status === 404 && (await get(B + "/api/login")).status === 404);
+  check("a PUT or DELETE to the API is 404", (await request(port, "PUT", B + "/api/commands", { "x-forwarded-for": LAN })).status === 404 && (await request(port, "DELETE", B + "/api/state", { "x-forwarded-for": LAN })).status === 404);
+
+  // ---- not logged in
+  const anon = await get(B + "/api/session");
+  check("the session endpoint says nobody is logged in, and shows the version", anon.status === 200 && anon.json.loggedIn === false && anon.json.version === "9.9.9" && anon.json.csrf === undefined);
+  check("the lists and the commands need a login", (await get(B + "/api/state")).status === 401 && (await post(B + "/api/commands", { commands: [["board", "hide", "1"]] })).status === 401);
+  check("a made-up session cookie is no use", (await get(B + "/api/state", { cookie: "abbs_admin=bogus" })).status === 401);
+
+  // ---- logging in
+  const ipA = "192.168.110.61", ipB = "192.168.110.62", ipC = "192.168.110.63";
+  const bad1 = await post(B + "/api/login", { handle: "SYSOP", password: "wrong" }, { "x-forwarded-for": ipA });
+  const bad2 = await post(B + "/api/login", { handle: "NOBODY", password: "x" }, { "x-forwarded-for": ipA });
+  const bad3 = await post(B + "/api/login", { handle: "TESTER", password: "tester-pw" }, { "x-forwarded-for": ipA });
+  check("a wrong password, an unknown handle and a correct password at too low a level are all refused with the SAME message",
+    bad1.status === 401 && bad2.status === 401 && bad3.status === 401 && bad1.text === bad2.text && bad2.text === bad3.text && bad1.json.error === "Login refused.");
+  check("the level-8 account is refused too (the sysop level is 9)", (await post(B + "/api/login", { handle: "DEPUTY", password: "deputy-pw" }, { "x-forwarded-for": ipB })).status === 401);
+  check("no cookie is set by a refused login", bad1.headers["set-cookie"] === undefined);
+  check("each failure was recorded against the caller's address", attempts.filter((a) => !a.ok && a.ip === ipA).length === 3);
+  check("empty fields, over-long fields and non-text fields are refused before any password test",
+    (await post(B + "/api/login", { handle: "", password: "x" }, { "x-forwarded-for": ipC })).status === 400 &&
+    (await post(B + "/api/login", { handle: "SYSOP" }, { "x-forwarded-for": ipC })).status === 400 &&
+    (await post(B + "/api/login", { handle: "S".repeat(33), password: "x" }, { "x-forwarded-for": ipC })).status === 400 &&
+    (await post(B + "/api/login", { handle: "SYSOP", password: "p".repeat(73) }, { "x-forwarded-for": ipC })).status === 400 &&
+    (await post(B + "/api/login", { handle: ["SYSOP"], password: { a: 1 } }, { "x-forwarded-for": ipC })).status === 400);
+  check("a login must be JSON", (await request(port, "POST", B + "/api/login", { "x-forwarded-for": ipC, "content-type": "application/x-www-form-urlencoded" }, "handle=SYSOP&password=sysop-pw")).status === 415);
+  check("a login from another site's page is refused", (await post(B + "/api/login", { handle: "SYSOP", password: "sysop-pw" }, { "x-forwarded-for": ipC, origin: "http://evil.example" })).status === 403);
+  check("malformed JSON and an oversized body are refused cleanly", (await post(B + "/api/login", "{not json", { "x-forwarded-for": ipC })).status === 400 && (await post(B + "/api/login", JSON.stringify({ handle: "a", password: "x".repeat(40000) }), { "x-forwarded-for": ipC })).status === 413);
+  check("none of those attempts got in", attempts.every((a) => !a.ok));
+
+  // the lock-out: 4 failures from one address block it, even with the right password
+  for (let i = 0; i < 4; i++) await post(B + "/api/login", { handle: "SYSOP", password: "nope" }, { "x-forwarded-for": "192.168.110.70" });
+  const locked = await post(B + "/api/login", { handle: "SYSOP", password: "sysop-pw" }, { "x-forwarded-for": "192.168.110.70" });
+  check("after repeated failures an address is locked out - even with the right password", locked.status === 429 && locked.headers["set-cookie"] === undefined);
+  check("...and the lock-out is per address (another address is unaffected)", (await login("SYSOP", "sysop-pw", { "x-forwarded-for": "192.168.110.71" })).res.status === 200);
+
+  const s = await login("sysop", "sysop-pw");
+  const flags = String((await post(B + "/api/login", { handle: "SYSOP", password: "sysop-pw" })).headers["set-cookie"]?.[0] ?? "");
+  check("the SYSOP can log in (the handle is not case-sensitive)", s.res.status === 200 && s.res.json.ok === true && s.res.json.handle === "SYSOP" && s.csrf.length >= 20 && s.cookie.startsWith("abbs_admin="));
+  check("the cookie is HttpOnly, SameSite=Strict, limited to the page's path, with a lifetime, and is not Secure over plain HTTP",
+    flags.includes("HttpOnly") && flags.includes("SameSite=Strict") && flags.includes("Path=/abbsadmin/") && /Max-Age=\d+/.test(flags) && !flags.includes("Secure"));
+  const secure = await post(B + "/api/login", { handle: "SYSOP", password: "sysop-pw" }, { "x-forwarded-proto": "https" });
+  check("behind HTTPS (as the proxy reports) the cookie is also Secure", String(secure.headers["set-cookie"]?.[0]).includes("; Secure"));
+  const s2 = await login("SYSOP", "sysop-pw");
+  check("every login gets a NEW session token and CSRF token", s2.cookie !== s.cookie && s2.csrf !== s.csrf && s.cookie.length > 40);
+  check("a successful login is NOT recorded as a BBS login attempt (it would inflate the BBS's call count)", attempts.every((a) => !a.ok));
+  check("a successful login is written to the audit log with who and from where", logs.some((l) => l.includes("web:SYSOP@" + LAN) && l.includes("login")));
+  const who = await get(B + "/api/session", auth(s));
+  check("a reloaded page gets its session back, with the CSRF token", who.json.loggedIn === true && who.json.handle === "SYSOP" && who.json.csrf === s.csrf);
+
+  // ---- reading the lists
+  const st = await get(B + "/api/state", auth(s));
+  check("the state lists every board and catalogue with counts, and no categories yet",
+    st.status === 200 && st.json.boards.areas.length === 2 && st.json.boards.categories.length === 0 && st.json.boards.areas[1].count === 1 && st.json.catalogs.areas[0].description === "Some files" && st.json.catalogs.areas[0].count === 0);
+  check("names are sent as plain JSON data (the page puts them in with textContent)", st.json.boards.areas[1].name === "<img src=x onerror=alert(1)>");
+
+  // ---- changing things: the protections
+  const body = [["category", "add", "board", "Misc Things"]];
+  check("a change with no CSRF token is refused", (await post(B + "/api/commands", { commands: body }, { cookie: s.cookie })).status === 403);
+  check("a change with the wrong CSRF token is refused", (await cmd({ cookie: s.cookie, csrf: "x".repeat(s.csrf.length) }, body)).status === 403 && (await cmd({ cookie: s.cookie, csrf: "short" }, body)).status === 403);
+  check("another session's CSRF token does not work for this session", (await cmd({ cookie: s.cookie, csrf: s2.csrf }, body)).status === 403);
+  check("a change from another site's page is refused even with the right token", (await cmd(s, body, { origin: "http://evil.example" })).status === 403 && (await cmd(s, body, { origin: "null" })).status === 403);
+  check("a change must be JSON", (await request(port, "POST", B + "/api/commands", { "x-forwarded-for": LAN, ...auth(s), "content-type": "text/plain" }, JSON.stringify({ commands: body }))).status === 415);
+  check("none of those changed anything", (db.prepare("SELECT COUNT(*) AS n FROM categories").get() as { n: number }).n === 0 && logs.every((l) => !l.includes("Misc Things")));
+  check("commands outside category/board/catalog are refused", (await cmd(s, [["list"]])).status === 400 && (await cmd(s, [["rm", "-rf", "/"]])).status === 400 && (await cmd(s, [["board", "hide", "1"], ["bash", "x"]])).status === 400);
+  check("malformed command lists are refused", (await cmd(s, [])).status === 400 && (await post(B + "/api/commands", { commands: "board hide 1" }, auth(s))).status === 400 && (await post(B + "/api/commands", {}, auth(s))).status === 400);
+  check("a refused batch ran NONE of its commands", (db.prepare("SELECT hidden FROM boards WHERE id = 1").get() as { hidden: number }).hidden === 0);
+
+  // ---- changing things: it works
+  const add = await cmd(s, body);
+  check("a category can be added from the page", add.status === 200 && add.json.ok === true && add.json.message.includes("Misc Things") && !!db.prepare("SELECT 1 FROM categories WHERE name = 'Misc Things' AND kind = 'board'").get());
+  check("...and the change was logged with the person, address and command, quoted as typed", logs.some((l) => l.includes("web:SYSOP@" + LAN) && l.includes('category add board "Misc Things"')));
+  const mv = await cmd(s, [["board", "move", "1", "1"]]);
+  check("an area can be moved into it", mv.json.ok === true && (db.prepare("SELECT category_id FROM boards WHERE id = 1").get() as { category_id: number }).category_id === 1);
+  const st2 = await get(B + "/api/state", auth(s));
+  check("the new state shows the category and the move", st2.json.boards.categories.length === 1 && st2.json.boards.categories[0].name === "Misc Things" && st2.json.boards.areas[0].category_id === 1);
+  const before = logs.length;
+  const noop = await cmd(s, [["board", "show", "1"]]);
+  check("a command that changes nothing says so and is not logged", noop.json.ok === true && logs.length === before);
+  const hide = await cmd(s, [["board", "hide", "1"]]);
+  check("hide works (the data stays)", hide.json.ok === true && (db.prepare("SELECT hidden FROM boards WHERE id = 1").get() as { hidden: number }).hidden === 1 && !!db.prepare("SELECT 1 FROM boards WHERE id = 1").get());
+  await cmd(s, [["board", "show", "1"]]);
+
+  // the rule that nothing is destroyed by accident
+  const rm = await cmd(s, [["board", "remove", "2"]]);
+  check("removing a board that holds posts is REFUSED, with the way to hide it - and nothing is lost",
+    rm.status === 200 && rm.json.ok === false && rm.json.message.includes("hide") && !!db.prepare("SELECT 1 FROM boards WHERE id = 2").get() && (db.prepare("SELECT COUNT(*) AS n FROM posts").get() as { n: number }).n === 1);
+  const batch = await cmd(s, [["category", "add", "board", "Zed"], ["board", "remove", "2"], ["category", "add", "board", "Never"]]);
+  check("a batch stops at the first refusal: earlier commands stay done, later ones are not run",
+    batch.json.ok === false && batch.json.results.length === 2 && !!db.prepare("SELECT 1 FROM categories WHERE name = 'Zed'").get() && !db.prepare("SELECT 1 FROM categories WHERE name = 'Never'").get());
+  const renum = await cmd(s, [["category", "order", "board", "2", "10"], ["category", "order", "board", "1", "20"]]);
+  check("a batch of changes (as 'move up') is applied in order and summarised",
+    renum.json.ok === true && renum.json.message === "Done (2 changes)." && (db.prepare("SELECT sort_order FROM categories WHERE id = 2").get() as { sort_order: number }).sort_order === 10);
+  const empty = await cmd(s, [["board", "show", "1"], ["catalog", "show", "1"]]);
+  check("a batch where nothing needed changing says so", empty.json.ok === true && empty.json.message === "Nothing needed changing.");
+  const refusedCmd = await cmd(s, [["board", "frobnicate", "1"]]);
+  check("the tool's own refusals reach the page as messages, not errors", refusedCmd.status === 200 && refusedCmd.json.ok === false && typeof refusedCmd.json.message === "string" && refusedCmd.json.message.length > 0);
+  check("an injected-looking name is stored as text and never executed",
+    (await cmd(s, [["board", "add", "x; DROP TABLE boards; --"]])).json.ok === true && (db.prepare("SELECT COUNT(*) AS n FROM boards").get() as { n: number }).n >= 3);
+
+  // ---- the texts
+  const tget = await get(B + "/api/texts", auth(s));
+  check("the texts list needs a login and shows the three main texts", (await get(B + "/api/texts")).status === 401 && tget.status === 200 &&
+    tget.json.texts.map((t: Json) => t.key).join() === "news,about,disclaimer" && tget.json.texts[0].body === "Old news" && tget.json.texts.every((t: Json) => t.core === true));
+  const bodyOf = (key: string) => (db.prepare("SELECT body FROM system_texts WHERE key = ?").get(key) as { body: string } | undefined)?.body;
+  const tsave = (key: unknown, text: unknown, extra: Record<string, string> = {}) => post(B + "/api/texts/save", { key, body: text }, { ...auth(s), ...extra });
+  check("saving a text needs the CSRF token, the same site and JSON",
+    (await post(B + "/api/texts/save", { key: "news", body: "x" }, { cookie: s.cookie })).status === 403 &&
+    (await tsave("news", "x", { origin: "http://evil.example" })).status === 403 &&
+    (await request(port, "POST", B + "/api/texts/save", { "x-forwarded-for": LAN, ...auth(s), "content-type": "text/plain" }, "{}")).status === 415 &&
+    (await post(B + "/api/texts/save", { key: "news", body: "x" })).status === 401 && bodyOf("news") === "Old news");
+  const logsBefore = logs.length;
+  const t1 = await tsave("news", "Line one\r\nLine two\twith tab\u001b[2J and escape\u202e\n\n\n");
+  check("a saved text is cleaned: one kind of new line, tabs as spaces, escape and bidi characters gone, no trailing blank lines",
+    t1.json.ok === true && bodyOf("news") === "Line one\nLine two    with tab[2J and escape");
+  check("...and the log names the text and its size but never its words", logs.length === logsBefore + 1 && logs[logs.length - 1].includes("text save news") && logs[logs.length - 1].includes("web:SYSOP@") && !logs[logs.length - 1].includes("Line one"));
+  const t2 = await tsave("news", "Line one\nLine two    with tab[2J and escape");
+  check("saving the same text again says no change and is not logged", t2.json.ok === true && t2.json.message.includes("no change") && logs.length === logsBefore + 1);
+  check("an empty text, an over-long text and too many lines are refused with a reason, and nothing changes",
+    (await tsave("news", "  \n ")).json.ok === false && (await tsave("news", "x".repeat(8001))).json.ok === false &&
+    (await tsave("news", Array.from({ length: 201 }, () => "a").join("\n"))).json.ok === false && bodyOf("news") === "Line one\nLine two    with tab[2J and escape");
+  check("exactly the limits are accepted", (await tsave("about", "y".repeat(8000))).json.ok === true && (await tsave("about", Array.from({ length: 200 }, () => "a").join("\n"))).json.ok === true);
+  check("only the known keys exist: nothing else can be written",
+    (await tsave("users", "x")).json.ok === false && (await tsave("news_10", "x")).json.ok === false && (await tsave("news_-1", "x")).json.ok === false &&
+    (await tsave("../x", "x")).json.ok === false && (await tsave("NEWS", "x")).json.ok === false && (await tsave("news ", "x")).json.ok === false &&
+    (db.prepare("SELECT COUNT(*) AS n FROM system_texts").get() as { n: number }).n === 3);
+  check("a key or body that is not text is a bad request", (await tsave(5, "x")).status === 400 && (await tsave("news", 5)).status === 400 && (await tsave(undefined, undefined)).status === 400);
+  check("a text with a name that looks like code or SQL is stored as plain text", (await tsave("disclaimer", "'); DROP TABLE users; -- <script>alert(1)</script>")).json.ok === true && bodyOf("disclaimer")!.startsWith("'); DROP") && !!db.prepare("SELECT 1 FROM boards").get());
+  const t3 = await tsave("news_3", "Level three news");
+  const tl = await get(B + "/api/texts", auth(s));
+  check("News for one level can be added, and then lists after the main texts, with its label", t3.json.ok === true && tl.json.texts.length === 4 && tl.json.texts[3].key === "news_3" && tl.json.texts[3].core === false && tl.json.texts[3].label.includes("level 3"));
+  const trm = (key: unknown, extra: Record<string, string> = {}) => post(B + "/api/texts/remove", { key }, { ...auth(s), ...extra });
+  check("the main texts cannot be removed", (await trm("news")).json.ok === false && (await trm("about")).json.ok === false && (await trm("disclaimer")).json.ok === false && bodyOf("news") !== undefined);
+  check("removing needs the CSRF token and the same site", (await post(B + "/api/texts/remove", { key: "news_3" }, { cookie: s.cookie })).status === 403 && (await trm("news_3", { origin: "http://evil.example" })).status === 403 && bodyOf("news_3") !== undefined);
+  check("a per-level News can be removed, and removing it again is harmless", (await trm("news_3")).json.ok === true && bodyOf("news_3") === undefined && (await trm("news_3")).json.message.includes("nothing to remove"));
+  check("removing a made-up key is refused", (await trm("x")).json.ok === false && (await trm(5)).status === 400);
+
+  // ---- logging out, expiry, limits
+  check("logging out needs the CSRF token", (await post(B + "/api/logout", {}, { cookie: s2.cookie })).status === 403);
+  const out = await post(B + "/api/logout", {}, auth(s2));
+  check("logging out ends that session and clears the cookie", out.status === 200 && String(out.headers["set-cookie"]?.[0]).includes("Max-Age=0") && (await get(B + "/api/state", auth(s2))).status === 401);
+  check("...other sessions carry on", (await get(B + "/api/state", auth(s))).status === 200);
+
+  const idle = await login("SYSOP", "sysop-pw");
+  clock.t += 30 * 60 * 1000 + 1;
+  check("a session with no activity for 30 minutes ends", (await get(B + "/api/state", auth(idle))).status === 401);
+  const active = await login("SYSOP", "sysop-pw");
+  let steps = 0;
+  for (; steps < 40; steps++) {
+    clock.t += 25 * 60 * 1000;
+    if ((await get(B + "/api/state", auth(active))).status === 401) break;
+  }
+  check("an ACTIVE session still ends 8 hours after login", steps >= 15 && steps < 25, `ended after ${steps} steps`);
+
+  const first = await login("SYSOP", "sysop-pw");
+  let newest = first;
+  for (let i = 0; i < 25; i++) { clock.t += 1000; newest = await login("SYSOP", "sysop-pw"); }
+  check("there is a cap on open sessions: after many logins the oldest is dropped and the newest works",
+    (await get(B + "/api/state", auth(first))).status === 401 && (await get(B + "/api/state", auth(newest))).status === 200);
+
+  // ---- a stricter level setting
+  const strict = createAdminApp(deps, { basePath: "/abbsadmin", minLevel: 10 });
+  const strictServer = http.createServer(strict);
+  await new Promise<void>((r) => strictServer.listen(0, "127.0.0.1", () => r()));
+  const sp = (strictServer.address() as AddressInfo).port;
+  const sres = await request(sp, "POST", B + "/api/login", { "x-forwarded-for": "192.168.110.99", "content-type": "application/json" }, JSON.stringify({ handle: "SYSOP", password: "sysop-pw" }));
+  check("the minimum level can be raised (a level-9 sysop is then refused)", sres.status === 401);
+  strictServer.close();
+  server.close();
+
+  console.log(`\n${checks} checks, ${failures} failed.`);
+  if (failures > 0) process.exitCode = 1; else console.log("All admin-page checks passed.");
+})().catch((err) => {
+  console.error("admin-check crashed:", err);
+  process.exit(1);
+});

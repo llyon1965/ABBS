@@ -1,0 +1,414 @@
+// The ADMIN WEB PAGE (1.5.0): a browser version of the area tool (areasRun.js) for the sysop.
+//
+// WHY IT IS SEPARATE FROM THE BBS: the public BBS has no admin features, by design - a bug in it must never
+// give anyone control. So this is its own small server (adminServer.ts), its own process, switched OFF unless
+// the sysop enables it. It reaches the database only through areas.ts's runAreaCommand - the very code the
+// command-line tool uses - so a button on the page can do nothing the command line cannot, and has the same
+// refusals (for example: an area holding posts or files can never be removed, only hidden).
+//
+// THE LAYERS, outermost first (each is meant to be enough on its own to stop a stranger):
+//   1. it listens on 127.0.0.1 only (adminServer.ts), and nginx lets only the LAN reach it (DEPLOY notes);
+//   2. every request must come, via the trusted local proxy, from a PRIVATE address (10/8, 172.16/12,
+//      192.168/16, loopback, fc00::/7) - anything else is refused before it is even read;
+//   3. a SYSOP login (level 9 or more) with the BBS's own lock-out after repeated failures;
+//   4. sessions: a random cookie (HttpOnly, SameSite=Strict, Secure behind HTTPS), idle and absolute expiry;
+//   5. every change needs the session's CSRF token in a header AND a same-site Origin (if the browser sends one),
+//      and only JSON is accepted;
+//   6. the page is plain HTML/CSS/JS served by this server (no third-party code), under a strict
+//      Content-Security-Policy, and it never puts data into the page as HTML (textContent only);
+//   7. only the commands "category ...", "board ..." and "catalog ..." can be run, as an argument LIST: there is
+//      no shell anywhere, so nothing typed can become a command.
+// Every change is logged to data/area-admin.log with who made it.
+
+import crypto from "crypto";
+import express, { NextFunction, Request, Response } from "express";
+import net from "net";
+import type Database from "better-sqlite3";
+import { areaOverview, runAreaCommand } from "./areas";
+import { areaLogLine, quoteArgs } from "./areaLog";
+import { canonicalIp, resolveClientIp } from "./clientIp";
+import { LIMITS } from "./limits";
+import { listTexts, removeText, saveText } from "./texts";
+import { ADMIN_CSS, ADMIN_JS, adminHtml } from "./adminUi";
+
+export const SESSION_COOKIE = "abbs_admin";
+export const MAX_COMMANDS = 30;
+const MAX_ARGS = 12;
+const MAX_ARG_LENGTH = 200;
+const MAX_SESSIONS = 20;
+const ALLOWED_FIRST_WORDS: ReadonlySet<string> = new Set(["category", "board", "catalog"]);
+
+/** What the admin page needs from the BBS - passed in, so the self-check can run the REAL app against an
+ *  isolated in-memory database with its own accounts. adminServer.ts wires in the real ones. */
+export interface AdminUser {
+  id: number;
+  handle: string;
+  security_level: number;
+}
+export interface AdminDeps {
+  db: Database.Database;
+  findUser(handle: string): AdminUser | undefined;
+  verifyPassword(user: AdminUser, password: string): boolean;
+  isLoginBlocked(handle: string, ip: string): boolean;
+  recordLoginAttempt(handle: string, success: boolean, ip: string): void;
+  /** Receives one finished log line (with its newline). */
+  writeLog(line: string): void;
+  /** Receives a message for the operator's console (refused requests that point at a setup problem). */
+  warn(message: string): void;
+  now(): number;
+  version: string;
+}
+export interface AdminOptions {
+  /** Where the page is mounted, e.g. "/abbsadmin" (never empty, never ends with a slash). */
+  basePath: string;
+  /** Lowest security level allowed in (default 9: the sysop). */
+  minLevel?: number;
+  /** A session with no request for this long ends (default 30 minutes). */
+  idleMs?: number;
+  /** A session ends this long after login whatever it does (default 8 hours). */
+  maxAgeMs?: number;
+}
+
+/** Is this one of the private address ranges a LAN uses (or this machine)? */
+export function isPrivateAddress(ip: string): boolean {
+  const a = canonicalIp(ip);
+  if (net.isIPv4(a)) {
+    const [p, q] = a.split(".").map(Number);
+    return p === 10 || p === 127 || (p === 172 && q >= 16 && q <= 31) || (p === 192 && q === 168);
+  }
+  if (net.isIPv6(a)) return a === "::1" || /^f[cd][0-9a-f]{2}:/.test(a);
+  return false;
+}
+
+interface AdminSession {
+  handle: string;
+  userId: number;
+  csrf: string;
+  created: number;
+  lastSeen: number;
+}
+
+function parseCookies(header: string | undefined): Map<string, string> {
+  const out = new Map<string, string>();
+  if (!header) return out;
+  for (const part of header.split(";")) {
+    const i = part.indexOf("=");
+    if (i < 0) continue;
+    const name = part.slice(0, i).trim();
+    if (name !== "" && !out.has(name)) out.set(name, part.slice(i + 1).trim());
+  }
+  return out;
+}
+
+const randomToken = (bytes: number): string => crypto.randomBytes(bytes).toString("base64url");
+
+/** The command lists the page may send: 1 to MAX_COMMANDS commands, each an argument list that starts with
+ *  category, board or catalog. Anything else is refused outright (null). */
+export function parseCommands(body: unknown): string[][] | null {
+  if (typeof body !== "object" || body === null) return null;
+  const list = (body as { commands?: unknown }).commands;
+  if (!Array.isArray(list) || list.length < 1 || list.length > MAX_COMMANDS) return null;
+  const out: string[][] = [];
+  for (const c of list) {
+    if (!Array.isArray(c) || c.length < 2 || c.length > MAX_ARGS) return null;
+    for (const a of c) if (typeof a !== "string" || a.length > MAX_ARG_LENGTH) return null;
+    if (!ALLOWED_FIRST_WORDS.has(c[0] as string)) return null;
+    out.push(c as string[]);
+  }
+  return out;
+}
+
+export function createAdminApp(deps: AdminDeps, options: AdminOptions): express.Express {
+  const base = options.basePath;
+  const minLevel = options.minLevel ?? 9;
+  const idleMs = options.idleMs ?? 30 * 60 * 1000;
+  const maxAgeMs = options.maxAgeMs ?? 8 * 60 * 60 * 1000;
+  const sessions = new Map<string, AdminSession>();
+
+  const app = express();
+  app.disable("x-powered-by");
+
+  // ---- headers on EVERY response
+  app.use((_req, res, next) => {
+    res.setHeader(
+      "Content-Security-Policy",
+      [
+        "default-src 'none'",
+        "script-src 'self'",
+        "style-src 'self'",
+        "img-src 'self' data:",
+        "connect-src 'self'",
+        "base-uri 'none'",
+        "form-action 'self'",
+        "frame-ancestors 'none'",
+      ].join("; ")
+    );
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+    next();
+  });
+
+  // ---- who is asking? Only a private address, arriving through the trusted local proxy, gets any further.
+  let lastWarned = 0;
+  app.use((req, res, next) => {
+    const r = resolveClientIp(req.headers["x-forwarded-for"], req.socket.remoteAddress, true, []);
+    if (!r.ok) {
+      const now = deps.now();
+      if (now - lastWarned > 60_000) {
+        lastWarned = now;
+        deps.warn(`ADMIN PROXY SETUP PROBLEM: ${r.reason}. Requests are being refused until this is fixed.`);
+      }
+      res.status(400).type("text/plain").send("Bad request");
+      return;
+    }
+    if (!isPrivateAddress(r.ip)) {
+      res.status(403).type("text/plain").send("Forbidden");
+      return;
+    }
+    res.locals.ip = r.ip;
+    next();
+  });
+
+  // ---- sessions
+  function sessionFor(req: Request): { token: string; session: AdminSession } | undefined {
+    const token = parseCookies(req.headers.cookie).get(SESSION_COOKIE);
+    if (!token) return undefined;
+    const session = sessions.get(token);
+    if (!session) return undefined;
+    const now = deps.now();
+    if (now - session.lastSeen > idleMs || now - session.created > maxAgeMs) {
+      sessions.delete(token);
+      return undefined;
+    }
+    session.lastSeen = now;
+    return { token, session };
+  }
+  const cookieFlags = (req: Request): string =>
+    `Path=${base}/; HttpOnly; SameSite=Strict${req.headers["x-forwarded-proto"] === "https" ? "; Secure" : ""}`;
+
+  /** Same-site check for requests that change things: a browser always sends Origin on a POST, and it must be
+   *  this very host. (No Origin = not a browser page; the CSRF token below is still required.) */
+  function sameOrigin(req: Request): boolean {
+    const origin = req.headers.origin;
+    if (origin === undefined) return true;
+    try {
+      return new URL(origin).host === req.headers.host;
+    } catch {
+      return false;
+    }
+  }
+  const refuse = (res: Response, status: number, error: string): void => {
+    res.status(status).json({ ok: false, error });
+  };
+  /** Common gate for every POST: JSON only, same site. */
+  function postGate(req: Request, res: Response): boolean {
+    if (!sameOrigin(req)) {
+      refuse(res, 403, "Refused (the request did not come from this page).");
+      return false;
+    }
+    if (!req.is("application/json")) {
+      refuse(res, 415, "Refused (JSON only).");
+      return false;
+    }
+    return true;
+  }
+  function csrfOk(req: Request, session: AdminSession): boolean {
+    const header = req.headers["x-csrf-token"];
+    if (typeof header !== "string") return false;
+    const a = Buffer.from(header);
+    const b = Buffer.from(session.csrf);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+
+  const router = express.Router();
+  const json = express.json({ limit: "32kb" }); // a text may be 8000 characters, up to 3 bytes each in JSON
+
+  // ---- the page itself
+  router.get("/", (_req, res) => {
+    res.type("html").send(adminHtml(base));
+  });
+  router.get("/admin.js", (_req, res) => {
+    res.type("application/javascript; charset=utf-8").send(ADMIN_JS);
+  });
+  router.get("/admin.css", (_req, res) => {
+    res.type("text/css; charset=utf-8").send(ADMIN_CSS);
+  });
+
+  // ---- who am I (also how a reloaded page gets its CSRF token back)
+  router.get("/api/session", (req, res) => {
+    const s = sessionFor(req);
+    if (!s) {
+      res.json({ loggedIn: false, version: deps.version });
+      return;
+    }
+    res.json({ loggedIn: true, handle: s.session.handle, csrf: s.session.csrf, version: deps.version });
+  });
+
+  // ---- login
+  router.post("/api/login", json, (req, res) => {
+    if (!postGate(req, res)) return;
+    const body = req.body as { handle?: unknown; password?: unknown };
+    const handle = typeof body.handle === "string" ? body.handle.trim() : "";
+    const password = typeof body.password === "string" ? body.password : "";
+    if (handle === "" || password === "" || handle.length > LIMITS.LINE_HANDLE || password.length > LIMITS.LINE_PASSWORD) {
+      refuse(res, 400, "Give a handle and a password.");
+      return;
+    }
+    const ip: string = res.locals.ip;
+    // The BBS's own lock-out, checked BEFORE the slow password test (as the BBS does).
+    if (deps.isLoginBlocked(handle, ip)) {
+      refuse(res, 429, "Too many failed login attempts. Please try again later.");
+      return;
+    }
+    const user = deps.findUser(handle);
+    const allowed = !!user && deps.verifyPassword(user, password) && user.security_level >= minLevel;
+    if (!allowed || !user) {
+      // Only FAILURES are recorded: a success would be counted as a BBS "call" in System Stats.
+      deps.recordLoginAttempt(handle, false, ip);
+      // One message for every kind of failure, so it cannot be used to discover accounts or levels.
+      refuse(res, 401, "Login refused.");
+      return;
+    }
+
+    if (sessions.size >= MAX_SESSIONS) {
+      const oldest = Array.from(sessions.entries()).sort((a, b) => a[1].lastSeen - b[1].lastSeen)[0];
+      if (oldest) sessions.delete(oldest[0]);
+    }
+    const now = deps.now();
+    const token = randomToken(32); // a NEW token on every login (no session fixation)
+    const session: AdminSession = { handle: user.handle, userId: user.id, csrf: randomToken(24), created: now, lastSeen: now };
+    sessions.set(token, session);
+    res.setHeader("Set-Cookie", `${SESSION_COOKIE}=${token}; ${cookieFlags(req)}; Max-Age=${Math.floor(maxAgeMs / 1000)}`);
+    deps.writeLog(areaLogLine(new Date(now), `web:${user.handle}@${ip}`, "login", "logged in to the admin page"));
+    res.json({ ok: true, handle: user.handle, csrf: session.csrf });
+  });
+
+  // ---- logout
+  router.post("/api/logout", json, (req, res) => {
+    if (!postGate(req, res)) return;
+    const s = sessionFor(req);
+    if (!s) {
+      refuse(res, 401, "Not logged in.");
+      return;
+    }
+    if (!csrfOk(req, s.session)) {
+      refuse(res, 403, "Refused (missing or wrong token).");
+      return;
+    }
+    sessions.delete(s.token);
+    res.setHeader("Set-Cookie", `${SESSION_COOKIE}=; ${cookieFlags(req)}; Max-Age=0`);
+    res.json({ ok: true });
+  });
+
+  // ---- what to show
+  router.get("/api/state", (req, res) => {
+    if (!sessionFor(req)) {
+      refuse(res, 401, "Not logged in.");
+      return;
+    }
+    res.json(areaOverview(deps.db));
+  });
+
+  // ---- make changes (the same commands as areasRun.js)
+  router.post("/api/commands", json, (req, res) => {
+    if (!postGate(req, res)) return;
+    const s = sessionFor(req);
+    if (!s) {
+      refuse(res, 401, "Not logged in.");
+      return;
+    }
+    if (!csrfOk(req, s.session)) {
+      refuse(res, 403, "Refused (missing or wrong token).");
+      return;
+    }
+    const commands = parseCommands(req.body);
+    if (!commands) {
+      refuse(res, 400, "That is not a command this page accepts.");
+      return;
+    }
+
+    const ip: string = res.locals.ip;
+    const results: Array<{ ok: boolean; message: string; changed: boolean }> = [];
+    let failed = false;
+    for (const args of commands) {
+      const r = runAreaCommand(deps.db, args);
+      if (!r.ok) {
+        results.push({ ok: false, message: r.reason, changed: false });
+        failed = true;
+        break; // stop at the first refusal, as a typed list of commands would
+      }
+      results.push({ ok: true, message: r.message, changed: r.changed });
+      if (r.changed) deps.writeLog(areaLogLine(new Date(deps.now()), `web:${s.session.handle}@${ip}`, quoteArgs(args), r.message));
+    }
+    const changedCount = results.filter((r) => r.changed).length;
+    const message = failed
+      ? results[results.length - 1].message
+      : results.length === 1
+      ? results[0].message
+      : changedCount === 0
+      ? "Nothing needed changing."
+      : `Done (${changedCount} change${changedCount === 1 ? "" : "s"}).`;
+    res.json({ ok: !failed, message, results });
+  });
+
+  // ---- the sysop's texts (News, About, disclaimer, per-level News)
+  router.get("/api/texts", (req, res) => {
+    if (!sessionFor(req)) {
+      refuse(res, 401, "Not logged in.");
+      return;
+    }
+    res.json({ texts: listTexts(deps.db) });
+  });
+  const textChange = (what: "save" | "remove") => (req: Request, res: Response): void => {
+    if (!postGate(req, res)) return;
+    const s = sessionFor(req);
+    if (!s) {
+      refuse(res, 401, "Not logged in.");
+      return;
+    }
+    if (!csrfOk(req, s.session)) {
+      refuse(res, 403, "Refused (missing or wrong token).");
+      return;
+    }
+    const body = req.body as { key?: unknown; body?: unknown };
+    if (typeof body.key !== "string" || (what === "save" && typeof body.body !== "string")) {
+      refuse(res, 400, "Bad request.");
+      return;
+    }
+    const r = what === "save" ? saveText(deps.db, body.key, body.body as string) : removeText(deps.db, body.key);
+    if (!r.ok) {
+      res.json({ ok: false, message: r.reason });
+      return;
+    }
+    // The log names the text and its size, never the text itself.
+    if (r.changed) deps.writeLog(areaLogLine(new Date(deps.now()), `web:${s.session.handle}@${res.locals.ip}`, `text ${what} ${body.key}`, r.message));
+    res.json({ ok: true, message: r.message });
+  };
+  router.post("/api/texts/save", json, textChange("save"));
+  router.post("/api/texts/remove", json, textChange("remove"));
+
+  // The bare address goes to the page (its relative links need the trailing slash).
+  // (Express would also match base + "/" here, so the path must be compared exactly or the page redirects to itself.)
+  app.get(base, (req, res, next) => {
+    if (req.path !== base) {
+      next();
+      return;
+    }
+    res.redirect(base + "/");
+  });
+  app.use(base, router);
+
+  // ---- anything else, and bad request bodies
+  app.use((_req, res) => {
+    res.status(404).type("text/plain").send("Not found");
+  });
+  app.use((err: { status?: number }, _req: Request, res: Response, _next: NextFunction) => {
+    const status = err && err.status === 413 ? 413 : 400;
+    res.status(status).json({ ok: false, error: "Bad request." });
+  });
+
+  return app;
+}

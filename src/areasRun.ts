@@ -1,5 +1,6 @@
 // Manages the message boards, the file catalogues and the CATEGORIES they are grouped under.
 // SYSOP ONLY: there is deliberately no in-app way to do this. See areas.ts for what each command does.
+// (The admin web page - adminServer.ts, off unless enabled - runs these same commands from a browser.)
 //
 //   node dist/areasRun.js list
 //   node dist/areasRun.js category add board "The BBS"
@@ -11,8 +12,8 @@
 // so no restart is needed. Every change is also written, one line each, to data/area-admin.log.
 // On a LOCAL DEVELOPMENT database add --dev-seed (as with the other tools).
 
-import fs from "fs";
-import path from "path";
+import os from "os";
+import { areaLogLine, appendAreaLog, quoteArgs } from "./areaLog";
 import { AREA_USAGE, runAreaCommand } from "./areas";
 
 async function main(): Promise<void> {
@@ -32,13 +33,9 @@ async function main(): Promise<void> {
   console.log(result.message);
 
   if (result.changed) {
-    const quoted = args.filter((a) => a !== "--dev-seed").map((a) => (/\s/.test(a) ? JSON.stringify(a) : a)).join(" ");
-    const line = `${new Date().toISOString()}  ${quoted}  ->  ${result.message}\n`;
-    try {
-      fs.appendFileSync(path.join(__dirname, "..", "data", "area-admin.log"), line);
-    } catch (err) {
-      console.error(`(The change was made, but the log line could not be written: ${(err as Error).message})`);
-    }
+    const who = `cli:${os.userInfo().username}`;
+    const problem = appendAreaLog(areaLogLine(new Date(), who, quoteArgs(args.filter((a) => a !== "--dev-seed")), result.message));
+    if (problem) console.error(`(The change was made, but the log line could not be written: ${problem})`);
     console.log("The BBS shows this to callers now; no restart is needed.");
   }
 }

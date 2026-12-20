@@ -1,0 +1,48 @@
+[Unit]
+Description=All American BBS - admin web page (LAN only, off unless ADMIN_ENABLE=1)
+After=network-online.target abbs.service
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# Same user and folder as the BBS service (see: systemctl cat abbs): it writes the same database.
+User=abbs
+Group=abbs
+WorkingDirectory=/opt/abbs
+# Holds ADMIN_ENABLE=1 (and optionally ADMIN_PORT, ADMIN_BASE_PATH). No secrets belong in it.
+EnvironmentFile=/etc/abbs-admin.env
+ExecStart=/usr/bin/node dist/adminServer.js
+Restart=on-failure
+RestartSec=5
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=abbs-admin
+
+# Sandboxing, as for the BBS: it may write only to the data folder and needs no outward network.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/abbs/data
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
