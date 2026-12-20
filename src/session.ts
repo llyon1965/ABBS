@@ -31,6 +31,7 @@ import { BOARDS, boardFor, createScores, formatScore, ScoreStore } from "./score
 import { createStore as createEmberStore, EmberStore } from "./ember/store";
 import { FullScreenEditor, EDITOR_LINE_LEN } from "./editor";
 import { orderThreads, quoteText, replySubject } from "./threads";
+import { headingFor } from "./areas";
 import { frame, loginScreen, paint, ROLE, rule, stripSgr, visibleWidth } from "./screen";
 import {
   findUserByHandle,
@@ -1313,9 +1314,13 @@ export class Session implements ChatParticipant {
           fresh.set(r.board_id, r.n);
         }
       }
+      // When the sysop has set up categories the boards are listed under a heading for each; the numbers
+      // still run straight through the whole list, so a caller just types the number they see.
+      const grouped = this.boardsList.some((b) => b.category_name);
       this.boardsList.forEach((b, i) => {
+        this.send(this.categoryHeading(this.boardsList, i));
         const n = fresh.get(b.id);
-        this.send(`  ${i + 1}) ${b.name}${n ? paint(ROLE.notice, `  (${n} new)`) : ""}\r\n`);
+        this.send(`${grouped ? "    " : "  "}${i + 1}) ${b.name}${n ? paint(ROLE.notice, `  (${n} new)`) : ""}\r\n`);
       });
     }
     this.promptPlain("\r\nEnter a board number, or Q to return to the main menu: ");
@@ -1616,11 +1621,21 @@ export class Session implements ChatParticipant {
     if (this.catalogsList.length === 0) {
       this.send("(no catalogs available to you yet)\r\n");
     } else {
+      const grouped = this.catalogsList.some((c) => c.category_name);
       this.catalogsList.forEach((c, i) => {
-        this.send(`  ${i + 1}) ${sanitizeForDisplay(c.name)}  -  ${sanitizeForDisplay(c.description)}\r\n`);
+        this.send(this.categoryHeading(this.catalogsList, i));
+        this.send(`${grouped ? "    " : "  "}${i + 1}) ${sanitizeForDisplay(c.name)}  -  ${sanitizeForDisplay(c.description)}\r\n`);
       });
     }
     this.promptPlain("\r\nEnter a catalog number, or Q to return to the main menu: ");
+  }
+
+  /** The category heading to print above list item `i` (see areas.ts headingFor), or "" when it needs none:
+   *  a blank line between groups, then the category's name in the heading colour. */
+  private categoryHeading(rows: ReadonlyArray<{ category_name?: string | null }>, i: number): string {
+    const name = headingFor(rows.map((r) => ({ category_name: r.category_name ?? null })), i);
+    if (name === "") return "";
+    return `${i === 0 ? "" : "\r\n"}  ${paint(ROLE.heading, sanitizeSingleLine(name))}\r\n`;
   }
 
   private submitCatalogsMenu(): void {

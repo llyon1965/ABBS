@@ -5,7 +5,7 @@ Nick Smith. It runs as a Node.js server with a terminal in the web page, and kee
 original: 80-column text screens in the C128's colours, message boards, file areas, private messages
 and 47 games.
 
-Version 1.3.11. Written in TypeScript (Node 22, Express, ws, SQLite via better-sqlite3); the terminal is
+Version 1.4.0. Written in TypeScript (Node 22, Express, ws, SQLite via better-sqlite3); the terminal is
 xterm.js, served from the same server.
 
 ## What it has
@@ -13,6 +13,11 @@ xterm.js, served from the same server.
 - Member accounts, message boards with threaded replies and optional quoting, private messages, file
   areas with one-time upload and download links, a "new since your last visit" scan, a last-callers
   list, and a choice of line editor or full-screen editor for writing messages.
+- Message boards and file areas can be grouped under category headings (for example Miscellaneous,
+  ABBS, Commodore 64). The sysop creates, renames, reorders and removes categories, and adds, moves,
+  hides or removes boards and file areas, with `node dist/areasRun.js` (run `node dist/areasRun.js help`
+  for the commands). Nothing is deleted by accident: an area that holds posts or files can only be
+  hidden, never removed, and with no categories the lists look as they always did.
 - File areas list two files side by side (highlighted name, description underneath); `?N` shows one in
   full, and the one-time download link stays on screen after it is shown.
 - A two-column main menu and a high-scores table (`W`): each member's best result in seven of the

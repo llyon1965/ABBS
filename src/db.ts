@@ -21,6 +21,7 @@ import bcrypt from "bcryptjs";
 import crypto from "crypto";
 import path from "path";
 import fs from "fs";
+import { listAreasForLevel, migrateAreaSchema } from "./areas";
 
 const DATA_DIR = path.join(__dirname, "..", "data");
 const DB_PATH = path.join(DATA_DIR, "abbs.sqlite");
@@ -208,6 +209,11 @@ if (!postColumns.some((c) => c.name === "thread_id")) {
 }
 db.exec("UPDATE posts SET thread_id = id WHERE thread_id IS NULL");
 
+// Migration 8: categories (1.4.0). A categories table, and boards.category_id / catalogs.category_id plus a
+// `hidden` flag on each, so the board and catalogue lists can be grouped under headings the sysop manages
+// (see areas.ts). Existing areas get no category and stay visible, so nothing changes until it is set up.
+migrateAreaSchema(db);
+
 // Indexes for the lookups run on EVERY login attempt / registration -
 // kept cheap so that a flood of attempts can't itself become a
 // slow-query problem. Created after the migrations above so the ip
@@ -240,6 +246,9 @@ export interface Board {
   name: string;
   read_level: number;
   post_level: number;
+  category_id?: number | null; // the category it is listed under (null = none)
+  category_name?: string | null; // joined in by the list queries, not a real column
+  hidden?: number; // 1 = not shown to callers
 }
 
 export interface Post {
@@ -288,6 +297,9 @@ export interface Catalog {
   description: string;
   read_level: number;
   post_level: number;
+  category_id?: number | null;
+  category_name?: string | null; // joined in by the list queries, not a real column
+  hidden?: number;
 }
 
 export interface FileRecord {
@@ -781,10 +793,10 @@ export function listMembers(limit: number): { members: MemberSummary[]; total: n
 
 // ---- message boards ----
 
+/** The boards a member at `level` may read, in LIST ORDER (by category, then id; hidden ones left out).
+ *  Callers pick by position in this list, so the order is what they see. */
 export function listBoardsForLevel(level: number): Board[] {
-  return db
-    .prepare("SELECT * FROM boards WHERE read_level <= ? ORDER BY id")
-    .all(level) as Board[];
+  return listAreasForLevel(db, "board", level) as Board[];
 }
 
 // ---- new-scan and last callers ----
@@ -801,7 +813,7 @@ export function countNewPostsByBoard(
     .prepare(
       `SELECT boards.id AS board_id, boards.name AS name, COUNT(*) AS n
        FROM posts JOIN boards ON boards.id = posts.board_id
-       WHERE boards.read_level <= ? AND posts.author_id != ? AND posts.created_at > ?
+       WHERE boards.read_level <= ? AND boards.hidden = 0 AND posts.author_id != ? AND posts.created_at > ?
        GROUP BY boards.id ORDER BY boards.id`
     )
     .all(level, userId, since) as Array<{ board_id: number; name: string; n: number }>;
@@ -817,7 +829,7 @@ export function countNewFilesByCatalog(
     .prepare(
       `SELECT catalogs.id AS catalog_id, catalogs.name AS name, COUNT(*) AS n
        FROM files JOIN catalogs ON catalogs.id = files.catalog_id
-       WHERE catalogs.read_level <= ? AND files.uploader_id != ? AND files.uploaded_at > ?
+       WHERE catalogs.read_level <= ? AND catalogs.hidden = 0 AND files.uploader_id != ? AND files.uploaded_at > ?
        GROUP BY catalogs.id ORDER BY catalogs.id`
     )
     .all(level, userId, since) as Array<{ catalog_id: number; name: string; n: number }>;
@@ -1022,10 +1034,9 @@ export function getSystemStats(): SystemStats {
 
 // ---- file transfer ("D - Downloads") ----
 
+/** The catalogues a member at `level` may read, in LIST ORDER (by category, then id; hidden ones left out). */
 export function listCatalogsForLevel(level: number): Catalog[] {
-  return db
-    .prepare("SELECT * FROM catalogs WHERE read_level <= ? ORDER BY id")
-    .all(level) as Catalog[];
+  return listAreasForLevel(db, "catalog", level) as Catalog[];
 }
 
 export function getCatalogById(id: number): Catalog | undefined {
