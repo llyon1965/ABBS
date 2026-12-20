@@ -25,6 +25,10 @@ import path from "path";
 /** abbs-YYYYMMDD-HHMMSS.sqlite (UTC). The ONLY names prune() will ever delete. */
 export const BACKUP_PATTERN = /^abbs-\d{8}-\d{6}\.sqlite$/;
 
+/** The ONLY leftovers from a run that prune() will ever delete: "<backup name>.partial" and the "-wal" / "-shm" files
+ *  SQLite can leave beside it. */
+const PARTIAL_PATTERN = /^abbs-\d{8}-\d{6}\.sqlite\.partial(-wal|-shm)?$/;
+
 /** A leftover ".partial" file older than this is from a failed run and is cleaned up. */
 const STALE_PARTIAL_MS = 60 * 60 * 1000;
 
@@ -63,7 +67,7 @@ export function prune(dir: string, keep: number): string[] {
     }
   }
   for (const name of fs.readdirSync(dir)) {
-    if (!name.endsWith(".partial") || !BACKUP_PATTERN.test(name.slice(0, -".partial".length))) continue;
+    if (!PARTIAL_PATTERN.test(name)) continue;
     const full = path.join(dir, name);
     if (Date.now() - fs.statSync(full).mtimeMs > STALE_PARTIAL_MS) {
       fs.rmSync(full, { force: true });
@@ -89,11 +93,23 @@ export async function backupDatabase(db: Database.Database, dir: string, keep: n
   fs.rmSync(partial, { force: true });
   try {
     await db.backup(partial);
+    // Make the copy a plain single file: switching it out of WAL mode folds in anything pending and removes its
+    // -wal and -shm files (a read-only check of a WAL-mode copy leaves them behind). A backup is then ONE file.
+    const copy = new Database(partial);
+    try {
+      copy.pragma("journal_mode = DELETE");
+    } finally {
+      copy.close();
+    }
     verifyBackup(partial);
     fs.renameSync(partial, finalPath);
   } catch (err) {
     fs.rmSync(partial, { force: true });
     throw err;
+  } finally {
+    // Whatever happened, no side files named for the temporary copy are left behind.
+    fs.rmSync(partial + "-wal", { force: true });
+    fs.rmSync(partial + "-shm", { force: true });
   }
   return { file: finalPath, bytes: fs.statSync(finalPath).size, pruned: prune(dir, keep) };
 }

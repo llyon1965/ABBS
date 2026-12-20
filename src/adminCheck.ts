@@ -442,7 +442,9 @@ const USERS: Record<string, { id: number; handle: string; security_level: number
     fileRow(1)!.original_filename === "Renamed Game.prg" && fileRow(1)!.description === "New words" && fileRow(1)!.catalog_id === 2);
   check("a refused change in a batch of fields changes none of them", (await fup({ id: 1, name: "Fine name", description: "" })).json.ok === false && fileRow(1)!.original_filename === "Renamed Game.prg");
   check("values of the wrong kind are a bad request", (await fup({ id: "1", name: "x" })).status === 400 && (await fup({ id: 1.5, name: "x" })).status === 400 && (await fup({ id: 1, name: 5 })).status === 400 && (await fup({ id: 1, catalog: "2" })).status === 400 && (await fdel({ id: "1" })).status === 400 && (await fdel({})).status === 400);
-  check("markup in a name is only text", (await fup({ id: 2, name: "<b>x</b>" })).json.ok === true && fileRow(2)!.original_filename === "<b>x</b>");
+  check("markup in a name is only text (a closing tag has a slash, which no file name may contain)",
+    (await fup({ id: 2, name: "<b>bold<b> <img src=x onerror=alert(1)>" })).json.ok === true && fileRow(2)!.original_filename === "<b>bold<b> <img src=x onerror=alert(1)>" &&
+    (await fup({ id: 2, name: "<b>x</b>" })).json.ok === false && fileRow(2)!.original_filename.startsWith("<b>bold<b>"));
 
   const doomed = fileRow(3)!;
   const dl = await fdel({ id: 3 });

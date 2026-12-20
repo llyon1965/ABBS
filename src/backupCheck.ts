@@ -40,6 +40,8 @@ const count = (db: Database.Database): number => (db.prepare("SELECT COUNT(*) AS
   check("the backup folder is created if missing (even nested)", fs.existsSync(dir));
   check("the backup has its final name, and no .partial is left behind", path.basename(result.file) === "abbs-20261002-030405.sqlite" && fs.readdirSync(dir).every((f) => !f.endsWith(".partial")), fs.readdirSync(dir).join());
   check("it is a real file with content", result.bytes > 1000 && fs.statSync(result.file).size === result.bytes);
+  check("the backup is ONE plain file: nothing else is left in the folder (no -wal or -shm side files), and it is not in WAL mode",
+    fs.readdirSync(dir).join() === "abbs-20261002-030405.sqlite" && (() => { const j = new Database(result.file, { readonly: true }); const m = j.pragma("journal_mode", { simple: true }); j.close(); return m === "delete"; })(), fs.readdirSync(dir).join());
   let sound = true; try { verifyBackup(result.file); } catch { sound = false; }
   check("it passes SQLite's own integrity check", sound);
 
@@ -80,6 +82,18 @@ const count = (db: Database.Database): number => (db.prepare("SELECT COUNT(*) AS
   check("...a fresh .partial (a backup in progress) is left alone", fs.existsSync(fresh));
   for (const keep of [NaN, Infinity, -Infinity]) { const d3 = tmp(); for (let d = 1; d <= 3; d++) fs.writeFileSync(path.join(d3, backupName(new Date(Date.UTC(2026, 8, d)))), "x"); const gone = prune(d3, keep); check(`keep=${keep} deletes NOTHING (a nonsense limit must never destroy backups)`, gone.length === 0 && fs.readdirSync(d3).length === 3); }
   for (const keep of [0, -3, 0.4]) { const d2 = tmp(); for (let d = 1; d <= 3; d++) fs.writeFileSync(path.join(d2, backupName(new Date(Date.UTC(2026, 8, d)))), "x"); prune(d2, keep); check(`keep=${keep} still keeps the newest backup (never zero)`, fs.readdirSync(d2).filter((f) => BACKUP_PATTERN.test(f)).length >= 1); }
+
+  // ---- leftovers from older runs: stale side files go, by exact name pattern only
+  const sdir = tmp();
+  const agePast = new Date(Date.now() - 3 * 3600 * 1000);
+  const stalePart = ["abbs-20260801-000000.sqlite.partial", "abbs-20260801-000000.sqlite.partial-wal", "abbs-20260801-000000.sqlite.partial-shm"];
+  for (const f of stalePart) { fs.writeFileSync(path.join(sdir, f), "old"); fs.utimesSync(path.join(sdir, f), agePast, agePast); }
+  fs.writeFileSync(path.join(sdir, "abbs-20261001-000000.sqlite.partial-wal"), "in use right now");
+  const odd = ["abbs-latest.sqlite.partial-wal", "abbs-20260801-000000.sqlite.partial-journal", "abbs-20260801-000000.sqlite-wal", "notes.partial-wal"];
+  for (const f of odd) { fs.writeFileSync(path.join(sdir, f), "not mine"); fs.utimesSync(path.join(sdir, f), agePast, agePast); }
+  const sgone = prune(sdir, 14);
+  check("stale .partial, .partial-wal and .partial-shm files are removed", stalePart.every((f) => !fs.existsSync(path.join(sdir, f))) && sgone.length === 3, sgone.join());
+  check("...a fresh side file (a backup in progress) and anything with another name are left alone", fs.existsSync(path.join(sdir, "abbs-20261001-000000.sqlite.partial-wal")) && odd.every((f) => fs.existsSync(path.join(sdir, f))));
 
   // ---- failure paths
   const fdir = tmp();
