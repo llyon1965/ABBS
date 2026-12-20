@@ -32,6 +32,7 @@ import { canonicalIp, resolveClientIp } from "./clientIp";
 import { LIMITS } from "./limits";
 import { listTexts, removeText, saveText } from "./texts";
 import { addLocalFile } from "./addFile";
+import { listAllMembers, setMemberLevel } from "./members";
 import { ADMIN_CSS, ADMIN_JS, adminHtml } from "./adminUi";
 
 export const SESSION_COOKIE = "abbs_admin";
@@ -444,6 +445,54 @@ export function createAdminApp(deps: AdminDeps, options: AdminOptions): express.
       });
     });
   }
+
+  // ---- members and their security levels
+  router.get("/api/members", (req, res) => {
+    const s = sessionFor(req);
+    if (!s) {
+      refuse(res, 401, "Not logged in.");
+      return;
+    }
+    const r = listAllMembers(deps.db);
+    res.json({
+      total: r.total,
+      truncated: r.truncated,
+      members: r.members.map((m) => ({
+        handle: m.handle,
+        level: m.security_level,
+        real_name: m.real_name,
+        email: m.email,
+        created_at: m.created_at,
+        last_login_at: m.last_login_at,
+        self: m.id === s.session.userId,
+      })),
+    });
+  });
+  router.post("/api/members/level", json, (req, res) => {
+    if (!postGate(req, res)) return;
+    const s = sessionFor(req);
+    if (!s) {
+      refuse(res, 401, "Not logged in.");
+      return;
+    }
+    if (!csrfOk(req, s.session)) {
+      refuse(res, 403, "Refused (missing or wrong token).");
+      return;
+    }
+    const body = req.body as { handle?: unknown; level?: unknown };
+    if (typeof body.handle !== "string" || body.handle === "" || body.handle.length > LIMITS.LINE_HANDLE || typeof body.level !== "number") {
+      refuse(res, 400, "Bad request.");
+      return;
+    }
+    const r = setMemberLevel(deps.db, s.session.userId, body.handle, body.level);
+    if (!r.ok) {
+      res.json({ ok: false, message: r.reason });
+      return;
+    }
+    // Logged by handle and levels only, never names or addresses.
+    if (r.changed) deps.writeLog(areaLogLine(new Date(deps.now()), `web:${s.session.handle}@${res.locals.ip}`, `member level ${body.handle}`, r.message));
+    res.json({ ok: true, message: r.message });
+  });
 
   // ---- the sysop's texts (News, About, disclaimer, per-level News)
   router.get("/api/texts", (req, res) => {

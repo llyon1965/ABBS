@@ -13,6 +13,7 @@ import Database from "better-sqlite3";
 import { AdminDeps, MAX_COMMANDS, createAdminApp, isPrivateAddress, parseCommands } from "./adminApp";
 import { ADMIN_CSS, ADMIN_JS, adminHtml } from "./adminUi";
 import { migrateAreaSchema } from "./areas";
+import { listAllMembers } from "./members";
 
 let checks = 0, failures = 0;
 function check(n: string, ok: boolean, d = ""): void { checks++; if (!ok) { failures++; console.log(`FAIL  ${n}${d ? "  (" + d + ")" : ""}`); } }
@@ -48,10 +49,17 @@ function newDb(): Database.Database {
     CREATE TABLE catalogs (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, description TEXT NOT NULL DEFAULT '', read_level INTEGER NOT NULL DEFAULT 0, post_level INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE files (id INTEGER PRIMARY KEY AUTOINCREMENT, catalog_id INTEGER NOT NULL, original_filename TEXT NOT NULL DEFAULT '', stored_filename TEXT NOT NULL DEFAULT '' UNIQUE,
       description TEXT NOT NULL DEFAULT '', uploader_id INTEGER NOT NULL DEFAULT 0, size_bytes INTEGER NOT NULL DEFAULT 0, download_count INTEGER NOT NULL DEFAULT 0, uploaded_at TEXT NOT NULL DEFAULT (datetime('now')));
-    CREATE TABLE users (id INTEGER PRIMARY KEY, handle TEXT UNIQUE NOT NULL COLLATE NOCASE, security_level INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE users (id INTEGER PRIMARY KEY, handle TEXT UNIQUE NOT NULL COLLATE NOCASE, security_level INTEGER NOT NULL DEFAULT 0, real_name TEXT, email TEXT, created_at TEXT, last_login_at TEXT);
     CREATE TABLE system_texts (key TEXT PRIMARY KEY, body TEXT NOT NULL);
   `);
   db.prepare("INSERT INTO users (id, handle, security_level) VALUES (1, 'SYSOP', 9)").run();
+  const addMember = db.prepare("INSERT INTO users (id, handle, security_level, real_name, email, created_at, last_login_at) VALUES (?, ?, ?, ?, ?, ?, ?)");
+  addMember.run(2, "TESTER", 1, "Test Person", "t@example.com", "2026-01-02 03:04:05", "2026-12-01 10:20:30");
+  addMember.run(3, "Deputy", 8, "Dee Puty", "d@example.com", "2026-02-02 03:04:05", null);
+  addMember.run(4, "newbie", 0, "New B", "n@example.com", "2026-12-19 03:04:05", null);
+  addMember.run(5, "deleted_5", 0, null, null, "2026-03-03 03:04:05", null);
+  addMember.run(6, "OtherSysop", 9, "Other S", "o@example.com", "2026-04-04 03:04:05", null);
+  addMember.run(7, "x; DROP TABLE users; --", 1, "<b>Bold</b>", "x@example.com", "2026-05-05 03:04:05", null);
   db.prepare("INSERT INTO system_texts (key, body) VALUES ('news', 'Old news'), ('about', 'About text'), ('disclaimer', 'Disclaimer text')").run();
   db.prepare("INSERT INTO boards (name) VALUES ('General')").run();
   db.prepare("INSERT INTO boards (name) VALUES ('<img src=x onerror=alert(1)>')").run(); // id 2, will hold a post
@@ -363,6 +371,42 @@ const USERS: Record<string, { id: number; handle: string; security_level: number
   check("no file, or a file under another field name, is a bad request", nofile.status === 400 && wrongField.status === 400 && fileCount() === filesBefore && leftovers() === 0);
   check("the same checks apply when the catalogue is hidden from callers (the sysop can still add to it)",
     (await cmd(s, [["catalog", "hide", "1"]])).json.ok === true && (await upl(good())).json.ok === true && (await cmd(s, [["catalog", "show", "1"]])).json.ok === true && fileCount() === filesBefore + 1);
+
+  // ---- members and their levels
+  check("the member list needs a login", (await get(B + "/api/members")).status === 401);
+  const ml = await get(B + "/api/members", auth(s));
+  check("the list is A-Z without erased accounts, marks you, and shows names and emails to the sysop",
+    ml.status === 200 && ml.json.total === 6 && ml.json.truncated === false &&
+    ml.json.members.map((m: Json) => m.handle).join("|") === "Deputy|newbie|OtherSysop|SYSOP|TESTER|x; DROP TABLE users; --" &&
+    ml.json.members.filter((m: Json) => m.self).map((m: Json) => m.handle).join() === "SYSOP" &&
+    ml.json.members[1].level === 0 && ml.json.members[1].email === "n@example.com" && ml.json.members[4].real_name === "Test Person" && ml.json.members[4].password_hash === undefined);
+  check("a long list is cut at the limit and says so", (() => { const r = listAllMembers(db, 2); return r.members.length === 2 && r.total === 6 && r.truncated === true; })());
+  const levelOf = (h: string): number | undefined => (db.prepare("SELECT security_level AS l FROM users WHERE handle = ? COLLATE NOCASE").get(h) as { l: number } | undefined)?.l;
+  const lvl = (handle: unknown, level: unknown, extra: Record<string, string> = {}) => post(B + "/api/members/level", { handle, level }, { ...auth(s), ...extra });
+  check("changing a level needs a login, the CSRF token, the same site and JSON",
+    (await post(B + "/api/members/level", { handle: "newbie", level: 3 })).status === 401 &&
+    (await post(B + "/api/members/level", { handle: "newbie", level: 3 }, { cookie: s.cookie })).status === 403 &&
+    (await lvl("newbie", 3, { origin: "http://evil.example" })).status === 403 &&
+    (await request(port, "POST", B + "/api/members/level", { "x-forwarded-for": LAN, ...auth(s), "content-type": "text/plain" }, "{}")).status === 415 &&
+    levelOf("newbie") === 0);
+  const lvBefore = logs.length;
+  const up3 = await lvl("NEWBIE", 3);
+  check("a member's level can be changed (the handle is not case-sensitive)", up3.json.ok === true && levelOf("newbie") === 3 && up3.json.message.includes("0 -> 3"));
+  check("...and logged with who, the member's handle and the levels - never their name or email",
+    logs.length === lvBefore + 1 && logs[logs.length - 1].includes("web:SYSOP@" + LAN) && logs[logs.length - 1].includes("member level") && logs[logs.length - 1].includes("0 -> 3") &&
+    !logs[logs.length - 1].includes("example.com") && !logs[logs.length - 1].includes("New B"));
+  const same = await lvl("newbie", 3);
+  check("setting the level it already has says so and is not logged", same.json.ok === true && same.json.message.includes("already") && logs.length === lvBefore + 1);
+  check("every level from 0 to 8 can be given", (await lvl("newbie", 8)).json.ok === true && levelOf("newbie") === 8 && (await lvl("newbie", 0)).json.ok === true && levelOf("newbie") === 0);
+  check("you cannot change your own level", (await lvl("SYSOP", 1)).json.ok === false && (await lvl("sysop", 5)).json.ok === false && levelOf("SYSOP") === 9);
+  check("another sysop (level 9) is not changed from the page, nor is anyone raised to 9 or beyond, or below 0",
+    (await lvl("OtherSysop", 1)).json.ok === false && levelOf("OtherSysop") === 9 &&
+    (await lvl("newbie", 9)).json.ok === false && (await lvl("newbie", 10)).json.ok === false && (await lvl("newbie", -1)).json.ok === false && levelOf("newbie") === 0);
+  check("a level that is not a whole number is refused", (await lvl("newbie", 1.5)).json.ok === false && levelOf("newbie") === 0);
+  check("a made-up member, an erased account and a missing handle are refused", (await lvl("nobody", 2)).json.ok === false && (await lvl("deleted_5", 2)).json.ok === false && levelOf("deleted_5") === 0);
+  check("a level or handle that is not the right kind of value is a bad request", (await lvl("newbie", "3")).status === 400 && (await lvl(5, 3)).status === 400 && (await lvl("", 3)).status === 400 && (await lvl("x".repeat(33), 3)).status === 400 && (await lvl("newbie", null)).status === 400 && levelOf("newbie") === 0);
+  check("a handle that looks like SQL is just a name", (await lvl("x; DROP TABLE users; --", 2)).json.ok === true && levelOf("x; DROP TABLE users; --") === 2 && levelOf("TESTER") === 1);
+  check("the page's script knows the members address", ADMIN_JS.includes("/api/members"));
 
   // ---- logging out, expiry, limits
   check("logging out needs the CSRF token", (await post(B + "/api/logout", {}, { cookie: s2.cookie })).status === 403);

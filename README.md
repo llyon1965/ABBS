@@ -19,8 +19,8 @@ xterm.js, served from the same server.
   for the commands). Nothing is deleted by accident: an area that holds posts or files can only be
   hidden, never removed, and with no categories the lists look as they always did.
 - An optional admin web page (off by default, a separate program) does the same area and category
-  jobs with buttons in a browser, edits the News, About and disclaimer texts, and uploads files into a
-  catalogue. It listens on 127.0.0.1 only, accepts only private-network addresses
+  jobs with buttons in a browser, edits the News, About and disclaimer texts, uploads files into a
+  catalogue, and changes members' security levels. It listens on 127.0.0.1 only, accepts only private-network addresses
   through your web server, and needs a SYSOP login. See `ADMIN.md`.
 - File areas list two files side by side (highlighted name, description underneath); `?N` shows one in
   full, and the one-time download link stays on screen after it is shown.

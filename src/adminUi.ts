@@ -370,6 +370,76 @@ export const ADMIN_JS: string = String.raw`
     return sec;
   }
 
+  // ---- members and their security levels
+  var membersBox = null;
+  var members = [];
+  var memberNote = "";
+  var memberFilter = "";
+
+  function loadMembers() {
+    return api("GET", "/api/members").then(function (r) {
+      if (r.status === 401) { showLogin("Your session has ended. Please log in again."); return; }
+      if (r.status !== 200) { say("Could not load the members (" + r.status + ").", true); return; }
+      members = r.data.members;
+      memberNote = r.data.truncated ? "Showing the first " + members.length + " of " + r.data.total + " members." : r.data.total + " members.";
+      renderMembers();
+    });
+  }
+
+  function renderMembers() {
+    membersBox.textContent = "";
+    membersBox.appendChild(el("h2", "", "Members"));
+    membersBox.appendChild(el("p", "dim", "A member's security level decides which boards and catalogues they may read and post to. A caller who is online now may keep the old level until they next log in. Your own level and other sysops' levels are not changed here, and level 9 is only given at the server. Names and email addresses are for your eyes only."));
+    var find = el("input");
+    find.type = "text"; find.placeholder = "Filter by handle, name or email"; find.size = 34; find.value = memberFilter;
+    membersBox.appendChild(find);
+    var count = el("span", "dim", "");
+    membersBox.appendChild(count);
+    var holder = el("div");
+    membersBox.appendChild(holder);
+    function draw() {
+      memberFilter = find.value;
+      var q = find.value.trim().toLowerCase();
+      holder.textContent = "";
+      var shown = members.filter(function (m) {
+        return q === "" || (m.handle + " " + (m.real_name || "") + " " + (m.email || "")).toLowerCase().indexOf(q) >= 0;
+      });
+      count.textContent = "  " + (q === "" ? memberNote : shown.length + " match. " + memberNote);
+      var t = el("table");
+      var hr = el("tr");
+      ["Handle", "Level", "Name", "Email", "Joined", "Last login (UTC)"].forEach(function (h) { hr.appendChild(el("th", "", h)); });
+      t.appendChild(hr);
+      shown.forEach(function (m) {
+        var tr = el("tr");
+        tr.appendChild(el("td", "", m.handle + (m.self ? "  (you)" : "")));
+        var lv = el("td");
+        if (m.self || m.level >= 9) {
+          lv.textContent = String(m.level) + (m.level >= 9 ? " (sysop)" : "");
+        } else {
+          var sel = el("select");
+          for (var n = 0; n <= 8; n++) sel.appendChild(option(String(n), String(n)));
+          sel.value = String(m.level);
+          sel.addEventListener("change", function () {
+            textPost("/api/members/level", { handle: m.handle, level: parseInt(sel.value, 10) }).then(function (d) {
+              if (d === null) return;
+              loadMembers();
+            });
+          });
+          lv.appendChild(sel);
+        }
+        tr.appendChild(lv);
+        tr.appendChild(el("td", "", m.real_name || ""));
+        tr.appendChild(el("td", "", m.email || ""));
+        tr.appendChild(el("td", "", (m.created_at || "").slice(0, 10)));
+        tr.appendChild(el("td", "", (m.last_login_at || "").slice(0, 16)));
+        t.appendChild(tr);
+      });
+      holder.appendChild(t);
+    }
+    find.addEventListener("input", draw);
+    draw();
+  }
+
   // ---- the sysop's texts: News, About, disclaimer, and News for one security level
   var textsBox = null;
   var texts = [];
@@ -468,6 +538,9 @@ export const ADMIN_JS: string = String.raw`
     main.appendChild(section("board", "Message boards", state.boards));
     main.appendChild(section("catalog", "File catalogues", state.catalogs));
     if (uploadMax > 0) main.appendChild(uploadSection());
+    membersBox = el("section");
+    main.appendChild(membersBox);
+    loadMembers();
     textsBox = el("section");
     main.appendChild(textsBox);
     loadTexts();

@@ -97,7 +97,15 @@ limit (default 100 MB) does. Files arrive first in `data/incoming/` and are remo
 are added or refused. A hidden catalogue accepts uploads too. Uploading is not logged by content: the log has
 the name, the catalogue and the size.
 
-**Texts** (third section): a text box for each of the News (menu N, and the once-a-day login news), About
+**Members:** a list of members (A-Z, with a filter box) showing handle, security level, real name, email,
+join date and last login (UTC), with a drop-down on each row to change that member's level (0 to 8). Names and
+email addresses are shown to the sysop only, as the login privacy notice says, and are never written to the
+log; the log records the handle and the old and new level. Guard-rails: you cannot change your own level;
+other sysops (level 9 or more) are not changed from the page, and nobody is raised to 9 from it (that stays
+a job at the server); erased accounts are not listed; the list stops at 1000 members and says so. A caller who
+is online when their level changes may keep the old level until they next log in.
+
+**Texts** (last section): a text box for each of the News (menu N, and the once-a-day login news), About
 this BBS (menu I) and the login disclaimer/privacy notice, plus an optional News shown *only* to callers at
 one exact security level (it replaces the general News for them; remove it to go back). It warns when a line
 is over 80 characters (the terminal's width). Texts are limited to 8000 characters and 200 lines, cannot be
@@ -106,5 +114,5 @@ changed and its size, never the words. The previous text is not kept (the nightl
 
 ## Limits of this version
 
-It manages categories, boards, catalogues, file uploads and the texts. Member levels, and renaming,
-moving or deleting a file that is already uploaded, are still done as before. Checks for it: `npm run admin-check` (part of `npm run check-all`).
+It manages categories, boards, catalogues, file uploads, member levels and the texts. Renaming, moving or
+deleting a file that is already uploaded, and creating or erasing accounts, are still done as before. Checks for it: `npm run admin-check` (part of `npm run check-all`).
