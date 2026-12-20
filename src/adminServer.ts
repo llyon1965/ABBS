@@ -72,6 +72,7 @@ async function main(): Promise<void> {
     },
     {
       basePath: basePath.value,
+      uploadDir: path.join(__dirname, "..", "data", "uploads"),
       // The same uploads folder the BBS and the add-file tool use; files arrive first in data/incoming.
       upload:
         uploadMb === 0

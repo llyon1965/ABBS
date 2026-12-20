@@ -72,6 +72,7 @@ export const ADMIN_JS: string = String.raw`
   var base = document.body.getAttribute("data-base");
   var csrf = "";
   var uploadMax = 0;
+  var canManageFiles = false;
   var state = null;
   var main = document.getElementById("main");
   var msg = document.getElementById("msg");
@@ -136,6 +137,7 @@ export const ADMIN_JS: string = String.raw`
         if (r.status === 200 && r.data.ok) {
           csrf = r.data.csrf;
           uploadMax = r.data.uploadMaxBytes || 0;
+          canManageFiles = !!r.data.canManageFiles;
           who.textContent = "Logged in as " + r.data.handle;
           say("");
           load();
@@ -370,6 +372,96 @@ export const ADMIN_JS: string = String.raw`
     return sec;
   }
 
+  // ---- files already in a catalogue: rename, describe, move, delete
+  var filesBox = null;
+  var filesCatalog = "";
+
+  function kb(bytes) {
+    if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + " MB";
+    if (bytes >= 1024) return Math.round(bytes / 1024) + " KB";
+    return bytes + " B";
+  }
+
+  function filesSection() {
+    var sec = el("section");
+    sec.appendChild(el("h2", "", "Manage files"));
+    var catalogs = state.catalogs.areas;
+    if (catalogs.length === 0) {
+      sec.appendChild(el("p", "dim", "There are no catalogues."));
+      return sec;
+    }
+    sec.appendChild(el("p", "dim", "Rename, re-describe, move or delete a file that is already in a catalogue. Deleting removes it from the BBS and from the disk and cannot be undone. A file's own contents never change."));
+    var sel = el("select");
+    catalogs.forEach(function (c) { sel.appendChild(option(String(c.id), c.id + "  " + c.name)); });
+    if (filesCatalog !== "") sel.value = filesCatalog;
+    filesCatalog = sel.value;
+    sec.appendChild(sel);
+    var holder = el("div");
+    sec.appendChild(holder);
+    function show() {
+      filesCatalog = sel.value;
+      holder.textContent = "";
+      api("GET", "/api/files?catalog=" + encodeURIComponent(sel.value)).then(function (r) {
+        if (r.status === 401) { showLogin("Your session has ended. Please log in again."); return; }
+        if (r.status !== 200) { say("Could not load the files (" + r.status + ").", true); return; }
+        drawFiles(holder, r.data, catalogs, show);
+      });
+    }
+    sel.addEventListener("change", show);
+    show();
+    return sec;
+  }
+
+  function drawFiles(holder, data, catalogs, again) {
+    holder.textContent = "";
+    if (data.files.length === 0) { holder.appendChild(el("p", "dim", "(no files)")); return; }
+    holder.appendChild(el("p", "dim", data.truncated ? "Showing the newest " + data.files.length + " of " + data.total + " files." : data.total + " files."));
+    var t = el("table");
+    var hr = el("tr");
+    ["ID", "Name", "Size", "Uploaded", "By", "Downloads", "Catalogue", "Actions"].forEach(function (h) { hr.appendChild(el("th", "", h)); });
+    t.appendChild(hr);
+    data.files.forEach(function (f) {
+      var tr = el("tr");
+      tr.appendChild(el("td", "", String(f.id)));
+      var nameCell = el("td");
+      nameCell.appendChild(el("span", "", f.original_filename));
+      nameCell.appendChild(el("div", "dim", f.description));
+      tr.appendChild(nameCell);
+      tr.appendChild(el("td", "", kb(f.size_bytes)));
+      tr.appendChild(el("td", "", (f.uploaded_at || "").slice(0, 10)));
+      tr.appendChild(el("td", "", f.uploader_handle || ""));
+      tr.appendChild(el("td", "", String(f.download_count)));
+      var mv = el("select");
+      catalogs.forEach(function (c) { mv.appendChild(option(String(c.id), c.name)); });
+      mv.value = filesCatalog;
+      mv.addEventListener("change", function () {
+        textPost("/api/files/update", { id: f.id, catalog: parseInt(mv.value, 10) }).then(function (d) {
+          if (d !== null) { again(); load(); }
+        });
+      });
+      var mvCell = el("td");
+      mvCell.appendChild(mv);
+      tr.appendChild(mvCell);
+      var act = el("td");
+      act.appendChild(button("Rename", function () {
+        var n = window.prompt("Name callers see:", f.original_filename);
+        if (n !== null) textPost("/api/files/update", { id: f.id, name: n }).then(function (d) { if (d !== null) again(); });
+      }, "small"));
+      act.appendChild(button("Describe", function () {
+        var d = window.prompt("One-line description (up to 80 characters):", f.description);
+        if (d !== null) textPost("/api/files/update", { id: f.id, description: d }).then(function (x) { if (x !== null) again(); });
+      }, "small"));
+      act.appendChild(button("Delete", function () {
+        if (window.confirm("Delete " + JSON.stringify(f.original_filename) + " from the BBS and the disk? This cannot be undone.")) {
+          textPost("/api/files/delete", { id: f.id }).then(function (x) { if (x !== null) { again(); load(); } });
+        }
+      }, "small"));
+      tr.appendChild(act);
+      t.appendChild(tr);
+    });
+    holder.appendChild(t);
+  }
+
   // ---- members and their security levels
   var membersBox = null;
   var members = [];
@@ -386,10 +478,53 @@ export const ADMIN_JS: string = String.raw`
     });
   }
 
+  var eraseBox = null;
+
+  // Erasing a member: first a PREVIEW from the server of exactly what would change, then the handle must be typed.
+  function eraseDialog(m) {
+    eraseBox.textContent = "";
+    var box = el("div", "cat");
+    box.appendChild(el("strong", "", "Erase " + m.handle + "?"));
+    box.appendChild(el("p", "dim", "This removes their personal data for good: the account is anonymised and cannot be logged into, their private messages and game records are deleted. It cannot be undone. Their posts and uploads stay under an anonymous name unless you choose otherwise."));
+    var del = el("input");
+    del.type = "checkbox";
+    var lab = el("label");
+    lab.appendChild(del);
+    lab.appendChild(document.createTextNode(" Also delete their board posts"));
+    box.appendChild(lab);
+    var list = el("ul");
+    box.appendChild(list);
+    var typed = el("input");
+    typed.type = "text"; typed.placeholder = "Type the handle to confirm"; typed.autocomplete = "off";
+    var go = button("Erase permanently", function () {
+      textPost("/api/members/erase", { handle: m.handle, deletePosts: del.checked, confirm: true, confirmHandle: typed.value }).then(function (d) {
+        if (d && d.ok) { eraseBox.textContent = ""; loadMembers(); }
+      });
+    });
+    go.disabled = true;
+    typed.addEventListener("input", function () { go.disabled = typed.value.trim().toLowerCase() !== m.handle.toLowerCase(); });
+    function preview() {
+      list.textContent = "";
+      api("POST", "/api/members/erase", { handle: m.handle, deletePosts: del.checked }).then(function (r) {
+        if (r.status === 401) { showLogin("Your session has ended. Please log in again."); return; }
+        if (r.status !== 200 || !r.data.ok) { say(r.data.message || r.data.error || "Could not preview that.", true); eraseBox.textContent = ""; return; }
+        r.data.steps.forEach(function (s) { list.appendChild(el("li", "", s.count + "  " + s.what)); });
+      });
+    }
+    del.addEventListener("change", preview);
+    box.appendChild(typed);
+    box.appendChild(go);
+    box.appendChild(button("Cancel", function () { eraseBox.textContent = ""; }));
+    eraseBox.appendChild(box);
+    preview();
+  }
+
   function renderMembers() {
     membersBox.textContent = "";
     membersBox.appendChild(el("h2", "", "Members"));
     membersBox.appendChild(el("p", "dim", "A member's security level decides which boards and catalogues they may read and post to. A caller who is online now may keep the old level until they next log in. Your own level and other sysops' levels are not changed here, and level 9 is only given at the server. Names and email addresses are for your eyes only."));
+    eraseBox = el("div");
+    membersBox.appendChild(eraseBox);
     var find = el("input");
     find.type = "text"; find.placeholder = "Filter by handle, name or email"; find.size = 34; find.value = memberFilter;
     membersBox.appendChild(find);
@@ -407,7 +542,7 @@ export const ADMIN_JS: string = String.raw`
       count.textContent = "  " + (q === "" ? memberNote : shown.length + " match. " + memberNote);
       var t = el("table");
       var hr = el("tr");
-      ["Handle", "Level", "Name", "Email", "Joined", "Last login (UTC)"].forEach(function (h) { hr.appendChild(el("th", "", h)); });
+      ["Handle", "Level", "Name", "Email", "Joined", "Last login (UTC)", ""].forEach(function (h) { hr.appendChild(el("th", "", h)); });
       t.appendChild(hr);
       shown.forEach(function (m) {
         var tr = el("tr");
@@ -432,6 +567,9 @@ export const ADMIN_JS: string = String.raw`
         tr.appendChild(el("td", "", m.email || ""));
         tr.appendChild(el("td", "", (m.created_at || "").slice(0, 10)));
         tr.appendChild(el("td", "", (m.last_login_at || "").slice(0, 16)));
+        var ex = el("td");
+        if (!m.self && m.level < 9) ex.appendChild(button("Erase...", function () { eraseDialog(m); }, "small"));
+        tr.appendChild(ex);
         t.appendChild(tr);
       });
       holder.appendChild(t);
@@ -538,6 +676,7 @@ export const ADMIN_JS: string = String.raw`
     main.appendChild(section("board", "Message boards", state.boards));
     main.appendChild(section("catalog", "File catalogues", state.catalogs));
     if (uploadMax > 0) main.appendChild(uploadSection());
+    if (canManageFiles) main.appendChild(filesSection());
     membersBox = el("section");
     main.appendChild(membersBox);
     loadMembers();
@@ -558,6 +697,7 @@ export const ADMIN_JS: string = String.raw`
     if (r.status === 200 && r.data.loggedIn) {
       csrf = r.data.csrf;
       uploadMax = r.data.uploadMaxBytes || 0;
+      canManageFiles = !!r.data.canManageFiles;
       who.textContent = "Logged in as " + r.data.handle;
       load();
     } else {

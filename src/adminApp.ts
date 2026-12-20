@@ -33,6 +33,8 @@ import { LIMITS } from "./limits";
 import { listTexts, removeText, saveText } from "./texts";
 import { addLocalFile } from "./addFile";
 import { listAllMembers, setMemberLevel } from "./members";
+import { deleteFile, listCatalogFiles, updateFile } from "./fileAdmin";
+import { eraseAccount } from "./dataRetention";
 import { ADMIN_CSS, ADMIN_JS, adminHtml } from "./adminUi";
 
 export const SESSION_COOKIE = "abbs_admin";
@@ -74,6 +76,8 @@ export interface AdminOptions {
   /** Switches on file upload: where the BBS keeps its files, a folder (NOT inside it) for files arriving, and the
    *  largest file in bytes. Without it there is no upload. */
   upload?: { uploadDir: string; tmpDir: string; maxBytes: number };
+  /** Where the BBS keeps its files. Switches on managing files already uploaded (rename, move, delete). */
+  uploadDir?: string;
 }
 
 /** Is this one of the private address ranges a LAN uses (or this machine)? */
@@ -251,7 +255,7 @@ export function createAdminApp(deps: AdminDeps, options: AdminOptions): express.
       res.json({ loggedIn: false, version: deps.version });
       return;
     }
-    res.json({ loggedIn: true, handle: s.session.handle, csrf: s.session.csrf, version: deps.version, uploadMaxBytes: options.upload?.maxBytes ?? 0 });
+    res.json({ loggedIn: true, handle: s.session.handle, csrf: s.session.csrf, version: deps.version, uploadMaxBytes: options.upload?.maxBytes ?? 0, canManageFiles: !!options.uploadDir });
   });
 
   // ---- login
@@ -290,7 +294,7 @@ export function createAdminApp(deps: AdminDeps, options: AdminOptions): express.
     sessions.set(token, session);
     res.setHeader("Set-Cookie", `${SESSION_COOKIE}=${token}; ${cookieFlags(req)}; Max-Age=${Math.floor(maxAgeMs / 1000)}`);
     deps.writeLog(areaLogLine(new Date(now), `web:${user.handle}@${ip}`, "login", "logged in to the admin page"));
-    res.json({ ok: true, handle: user.handle, csrf: session.csrf, uploadMaxBytes: options.upload?.maxBytes ?? 0 });
+    res.json({ ok: true, handle: user.handle, csrf: session.csrf, uploadMaxBytes: options.upload?.maxBytes ?? 0, canManageFiles: !!options.uploadDir });
   });
 
   // ---- logout
@@ -492,6 +496,105 @@ export function createAdminApp(deps: AdminDeps, options: AdminOptions): express.
     // Logged by handle and levels only, never names or addresses.
     if (r.changed) deps.writeLog(areaLogLine(new Date(deps.now()), `web:${s.session.handle}@${res.locals.ip}`, `member level ${body.handle}`, r.message));
     res.json({ ok: true, message: r.message });
+  });
+
+  /** The gate every JSON change passes: same site, JSON, logged in, CSRF token. Null (after answering) if refused. */
+  function authedPost(req: Request, res: Response): AdminSession | null {
+    if (!postGate(req, res)) return null;
+    const s = sessionFor(req);
+    if (!s) {
+      refuse(res, 401, "Not logged in.");
+      return null;
+    }
+    if (!csrfOk(req, s.session)) {
+      refuse(res, 403, "Refused (missing or wrong token).");
+      return null;
+    }
+    return s.session;
+  }
+  const logChange = (res: Response, who: AdminSession, command: string, message: string): void =>
+    deps.writeLog(areaLogLine(new Date(deps.now()), `web:${who.handle}@${res.locals.ip}`, command, message));
+
+  // ---- files already in a catalogue: list, rename/describe/move, delete
+  if (options.uploadDir) {
+    const filesDir = options.uploadDir;
+    router.get("/api/files", (req, res) => {
+      if (!sessionFor(req)) {
+        refuse(res, 401, "Not logged in.");
+        return;
+      }
+      const catalog = Number(req.query.catalog);
+      if (!Number.isInteger(catalog) || catalog < 1) {
+        refuse(res, 400, "Bad request.");
+        return;
+      }
+      res.json(listCatalogFiles(deps.db, catalog));
+    });
+    router.post("/api/files/update", json, (req, res) => {
+      const who = authedPost(req, res);
+      if (!who) return;
+      const b = req.body as { id?: unknown; name?: unknown; description?: unknown; catalog?: unknown };
+      const ok = (v: unknown, type: string): boolean => v === undefined || typeof v === type;
+      if (typeof b.id !== "number" || !Number.isInteger(b.id) || !ok(b.name, "string") || !ok(b.description, "string") || !ok(b.catalog, "number")) {
+        refuse(res, 400, "Bad request.");
+        return;
+      }
+      const r = updateFile(deps.db, b.id, { name: b.name as string | undefined, description: b.description as string | undefined, catalog: b.catalog as number | undefined });
+      if (!r.ok) {
+        res.json({ ok: false, message: r.reason });
+        return;
+      }
+      if (r.changed) logChange(res, who, `file update ${b.id}`, r.message);
+      res.json({ ok: true, message: r.message });
+    });
+    router.post("/api/files/delete", json, (req, res) => {
+      const who = authedPost(req, res);
+      if (!who) return;
+      const b = req.body as { id?: unknown };
+      if (typeof b.id !== "number" || !Number.isInteger(b.id)) {
+        refuse(res, 400, "Bad request.");
+        return;
+      }
+      const r = deleteFile(deps.db, filesDir, b.id);
+      if (!r.ok) {
+        res.json({ ok: false, message: r.reason });
+        return;
+      }
+      logChange(res, who, `file delete ${b.id}`, r.message);
+      res.json({ ok: true, message: r.message });
+    });
+  }
+
+  // ---- erasing a member's personal data (the same code as `npm run account-erase`). Two steps: with confirm absent
+  // it is a DRY RUN that reports what would happen and changes nothing; to do it, the request must say confirm and
+  // repeat the member's handle.
+  router.post("/api/members/erase", json, (req, res) => {
+    const who = authedPost(req, res);
+    if (!who) return;
+    const b = req.body as { handle?: unknown; deletePosts?: unknown; confirm?: unknown; confirmHandle?: unknown };
+    if (typeof b.handle !== "string" || b.handle.trim() === "" || b.handle.length > LIMITS.LINE_HANDLE) {
+      refuse(res, 400, "Bad request.");
+      return;
+    }
+    const confirm = b.confirm === true;
+    if (confirm && (typeof b.confirmHandle !== "string" || b.confirmHandle.trim().toLowerCase() !== b.handle.trim().toLowerCase())) {
+      res.json({ ok: false, message: "To erase, type the member's handle exactly." });
+      return;
+    }
+    const target = deps.findUser(b.handle.trim());
+    if (target && target.id === who.userId) {
+      res.json({ ok: false, message: "You cannot erase your own account." });
+      return;
+    }
+    const deletePosts = b.deletePosts === true;
+    const r = eraseAccount(deps.db, b.handle, { deletePosts, dryRun: !confirm });
+    if (!r.ok) {
+      res.json({ ok: false, message: r.reason });
+      return;
+    }
+    // The log names the account and what was chosen, nothing personal.
+    if (confirm) logChange(res, who, `member erase ${b.handle.trim()}`, `erased as ${r.newHandle} (board posts ${deletePosts ? "deleted" : "kept"})`);
+    res.json({ ok: true, dryRun: !confirm, oldHandle: r.oldHandle, newHandle: r.newHandle, steps: r.steps, message: confirm ? `${r.oldHandle} erased (now ${r.newHandle}).` : "Preview only: nothing has been changed." });
   });
 
   // ---- the sysop's texts (News, About, disclaimer, per-level News)

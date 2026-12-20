@@ -45,11 +45,13 @@ function newDb(): Database.Database {
   const db = new Database(":memory:");
   db.exec(`
     CREATE TABLE boards (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, read_level INTEGER NOT NULL DEFAULT 0, post_level INTEGER NOT NULL DEFAULT 0);
-    CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, board_id INTEGER NOT NULL);
+    CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, board_id INTEGER NOT NULL, author_id INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE login_attempts (id INTEGER PRIMARY KEY AUTOINCREMENT, handle_attempted TEXT NOT NULL);
+    CREATE TABLE private_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, from_user_id INTEGER NOT NULL, to_user_id INTEGER NOT NULL);
     CREATE TABLE catalogs (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, description TEXT NOT NULL DEFAULT '', read_level INTEGER NOT NULL DEFAULT 0, post_level INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE files (id INTEGER PRIMARY KEY AUTOINCREMENT, catalog_id INTEGER NOT NULL, original_filename TEXT NOT NULL DEFAULT '', stored_filename TEXT NOT NULL DEFAULT '' UNIQUE,
       description TEXT NOT NULL DEFAULT '', uploader_id INTEGER NOT NULL DEFAULT 0, size_bytes INTEGER NOT NULL DEFAULT 0, download_count INTEGER NOT NULL DEFAULT 0, uploaded_at TEXT NOT NULL DEFAULT (datetime('now')));
-    CREATE TABLE users (id INTEGER PRIMARY KEY, handle TEXT UNIQUE NOT NULL COLLATE NOCASE, security_level INTEGER NOT NULL DEFAULT 0, real_name TEXT, email TEXT, created_at TEXT, last_login_at TEXT);
+    CREATE TABLE users (id INTEGER PRIMARY KEY, handle TEXT UNIQUE NOT NULL COLLATE NOCASE, security_level INTEGER NOT NULL DEFAULT 0, real_name TEXT, email TEXT, created_at TEXT, last_login_at TEXT, password_hash TEXT, credits INTEGER NOT NULL DEFAULT 0, registered_ip TEXT);
     CREATE TABLE system_texts (key TEXT PRIMARY KEY, body TEXT NOT NULL);
   `);
   db.prepare("INSERT INTO users (id, handle, security_level) VALUES (1, 'SYSOP', 9)").run();
@@ -124,7 +126,7 @@ const USERS: Record<string, { id: number; handle: string; security_level: number
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "abbs-admin-check-"));
   const uploadDir = path.join(work, "uploads");
   const tmpDir = path.join(work, "incoming");
-  const app = createAdminApp(deps, { basePath: "/abbsadmin", upload: { uploadDir, tmpDir, maxBytes: 2000 } });
+  const app = createAdminApp(deps, { basePath: "/abbsadmin", uploadDir, upload: { uploadDir, tmpDir, maxBytes: 2000 } });
   const server = http.createServer(app);
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
   const port = (server.address() as AddressInfo).port;
@@ -407,6 +409,88 @@ const USERS: Record<string, { id: number; handle: string; security_level: number
   check("a level or handle that is not the right kind of value is a bad request", (await lvl("newbie", "3")).status === 400 && (await lvl(5, 3)).status === 400 && (await lvl("", 3)).status === 400 && (await lvl("x".repeat(33), 3)).status === 400 && (await lvl("newbie", null)).status === 400 && levelOf("newbie") === 0);
   check("a handle that looks like SQL is just a name", (await lvl("x; DROP TABLE users; --", 2)).json.ok === true && levelOf("x; DROP TABLE users; --") === 2 && levelOf("TESTER") === 1);
   check("the page's script knows the members address", ADMIN_JS.includes("/api/members"));
+
+  // ---- files already uploaded: list, rename / describe / move, delete
+  check("the session answer says file management is on, and the page's script knows its addresses",
+    (await get(B + "/api/session", auth(s))).json.canManageFiles === true && ADMIN_JS.includes("/api/files/update") && ADMIN_JS.includes("/api/files/delete") && ADMIN_JS.includes("/api/members/erase"));
+  check("the file list needs a login and a catalogue number", (await get(B + "/api/files?catalog=1")).status === 401 && (await get(B + "/api/files", auth(s))).status === 400 && (await get(B + "/api/files?catalog=x", auth(s))).status === 400 && (await get(B + "/api/files?catalog=0", auth(s))).status === 400);
+  const fl = await get(B + "/api/files?catalog=1", auth(s));
+  check("a catalogue's files are listed newest first with who uploaded them", fl.status === 200 && fl.json.total === fileCount() && fl.json.files[0].id > fl.json.files[fl.json.files.length - 1].id && fl.json.files[0].uploader_handle === "SYSOP" && fl.json.truncated === false && fl.json.files[0].stored_filename === undefined);
+  const fup = (body: unknown, extra: Record<string, string> = {}) => post(B + "/api/files/update", body, { ...auth(s), ...extra });
+  const fdel = (body: unknown, extra: Record<string, string> = {}) => post(B + "/api/files/delete", body, { ...auth(s), ...extra });
+  const fileRow = (id: number) => db.prepare("SELECT * FROM files WHERE id = ?").get(id) as { original_filename: string; description: string; catalog_id: number; stored_filename: string } | undefined;
+  check("changing or deleting a file needs a login, the CSRF token, the same site and JSON",
+    (await post(B + "/api/files/update", { id: 1, name: "z" })).status === 401 && (await post(B + "/api/files/update", { id: 1, name: "z" }, { cookie: s.cookie })).status === 403 &&
+    (await fup({ id: 1, name: "z" }, { origin: "http://evil.example" })).status === 403 &&
+    (await post(B + "/api/files/delete", { id: 1 })).status === 401 && (await post(B + "/api/files/delete", { id: 1 }, { cookie: s.cookie })).status === 403 && (await fdel({ id: 1 }, { origin: "http://evil.example" })).status === 403 &&
+    (await request(port, "POST", B + "/api/files/delete", { "x-forwarded-for": LAN, ...auth(s), "content-type": "text/plain" }, "{}")).status === 415 &&
+    fileRow(1)?.original_filename === "My Game.prg" && stored().length === fileCount());
+  const storedBefore = fileRow(1)!.stored_filename;
+  const fLogs = logs.length;
+  const rn = await fup({ id: 1, name: "  Renamed\tGame.prg ", description: "New words" });
+  check("a file can be renamed and re-described (cleaned like any name), and its stored name on disk never changes",
+    rn.json.ok === true && fileRow(1)!.original_filename === "Renamed Game.prg" && fileRow(1)!.description === "New words" && fileRow(1)!.stored_filename === storedBefore && fs.existsSync(path.join(uploadDir, storedBefore)));
+  check("...and logged with the file number and what changed", logs.length === fLogs + 1 && logs[logs.length - 1].includes("file update 1") && logs[logs.length - 1].includes("web:SYSOP@"));
+  check("changing nothing says so and is not logged", (await fup({ id: 1, name: "Renamed Game.prg", description: "New words" })).json.message.includes("no change") && logs.length === fLogs + 1);
+  check("a catalogue to move to must exist", (await cmd(s, [["catalog", "add", "Second"]])).json.ok === true);
+  const moveRes = await fup({ id: 1, catalog: 2 });
+  check("a file can be moved to another catalogue", moveRes.json.ok === true && moveRes.json.message.includes("moved to Second") && fileRow(1)!.catalog_id === 2 && (await get(B + "/api/files?catalog=2", auth(s))).json.total === 1);
+  check("names, descriptions and catalogues that are not allowed are refused with a reason, and nothing changes",
+    (await fup({ id: 1, name: "" })).json.ok === false && (await fup({ id: 1, name: "a/b" })).json.ok === false && (await fup({ id: 1, name: "a\\b" })).json.ok === false && (await fup({ id: 1, name: ".." })).json.ok === false &&
+    (await fup({ id: 1, name: "n".repeat(121) })).json.ok === false && (await fup({ id: 1, description: "  " })).json.ok === false && (await fup({ id: 1, description: "d".repeat(81) })).json.ok === false &&
+    (await fup({ id: 1, catalog: 99 })).json.ok === false && (await fup({ id: 1, catalog: 1.5 })).json.ok === false && (await fup({ id: 999, name: "x" })).json.ok === false &&
+    fileRow(1)!.original_filename === "Renamed Game.prg" && fileRow(1)!.description === "New words" && fileRow(1)!.catalog_id === 2);
+  check("a refused change in a batch of fields changes none of them", (await fup({ id: 1, name: "Fine name", description: "" })).json.ok === false && fileRow(1)!.original_filename === "Renamed Game.prg");
+  check("values of the wrong kind are a bad request", (await fup({ id: "1", name: "x" })).status === 400 && (await fup({ id: 1.5, name: "x" })).status === 400 && (await fup({ id: 1, name: 5 })).status === 400 && (await fup({ id: 1, catalog: "2" })).status === 400 && (await fdel({ id: "1" })).status === 400 && (await fdel({})).status === 400);
+  check("markup in a name is only text", (await fup({ id: 2, name: "<b>x</b>" })).json.ok === true && fileRow(2)!.original_filename === "<b>x</b>");
+
+  const doomed = fileRow(3)!;
+  const dl = await fdel({ id: 3 });
+  check("deleting a file removes its listing AND its file on disk, and nothing else",
+    dl.json.ok === true && fileRow(3) === undefined && !fs.existsSync(path.join(uploadDir, doomed.stored_filename)) && fileRow(1) !== undefined && fs.existsSync(path.join(uploadDir, storedBefore)) && stored().length === fileCount());
+  check("...and it is logged", logs[logs.length - 1].includes("file delete 3"));
+  check("deleting a file that is gone is refused", (await fdel({ id: 3 })).json.ok === false);
+  fs.writeFileSync(path.join(work, "evil"), "must survive");
+  db.prepare("INSERT INTO files (id, catalog_id, original_filename, stored_filename, description, uploader_id, size_bytes) VALUES (50, 1, 'trav', '../evil', 'd', 1, 1)").run();
+  const trav = await fdel({ id: 50 });
+  check("a stored name of the wrong shape never touches the disk (the row goes, with a warning, and nothing outside the uploads folder is removed)",
+    trav.json.ok === true && trav.json.message.includes("not of the usual shape") && fileRow(50) === undefined && fs.readFileSync(path.join(work, "evil"), "utf8") === "must survive");
+
+  // ---- erasing a member
+  db.prepare("INSERT INTO posts (board_id, author_id) VALUES (1, 4), (1, 7)").run();
+  db.prepare("INSERT INTO private_messages (from_user_id, to_user_id) VALUES (4, 2), (2, 4), (2, 3)").run();
+  db.prepare("INSERT INTO login_attempts (handle_attempted) VALUES ('newbie'), ('NEWBIE'), ('TESTER')").run();
+  const memberRow = (id: number) => db.prepare("SELECT * FROM users WHERE id = ?").get(id) as { handle: string; real_name: string | null; email: string | null; security_level: number; password_hash: string | null };
+  const count = (sql: string): number => (db.prepare(sql).get() as { n: number }).n;
+  const erase = (body: unknown, extra: Record<string, string> = {}) => post(B + "/api/members/erase", body, { ...auth(s), ...extra });
+  check("erasing needs a login, the CSRF token, the same site and JSON; the handle must be a proper value",
+    (await post(B + "/api/members/erase", { handle: "newbie" })).status === 401 && (await post(B + "/api/members/erase", { handle: "newbie" }, { cookie: s.cookie })).status === 403 &&
+    (await erase({ handle: "newbie" }, { origin: "http://evil.example" })).status === 403 &&
+    (await request(port, "POST", B + "/api/members/erase", { "x-forwarded-for": LAN, ...auth(s), "content-type": "text/plain" }, "{}")).status === 415 &&
+    (await erase({ handle: 5 })).status === 400 && (await erase({ handle: "" })).status === 400 && (await erase({ handle: "x".repeat(33) })).status === 400 && memberRow(4).handle === "newbie");
+  const eraseLogs = logs.length;
+  const prev = await erase({ handle: "newbie" });
+  check("without confirmation it is only a PREVIEW: it lists what would change and changes nothing",
+    prev.json.ok === true && prev.json.dryRun === true && prev.json.newHandle === "deleted_4" && Array.isArray(prev.json.steps) && prev.json.steps.length > 3 &&
+    memberRow(4).handle === "newbie" && memberRow(4).email === "n@example.com" && count("SELECT COUNT(*) AS n FROM private_messages") === 3 && count("SELECT COUNT(*) AS n FROM login_attempts") === 3 && logs.length === eraseLogs);
+  check("confirming without the handle typed, or with a different one, does nothing",
+    (await erase({ handle: "newbie", confirm: true })).json.ok === false && (await erase({ handle: "newbie", confirm: true, confirmHandle: "TESTER" })).json.ok === false && (await erase({ handle: "newbie", confirm: true, confirmHandle: 4 })).json.ok === false &&
+    (await erase({ handle: "newbie", confirm: "yes", confirmHandle: "newbie" })).json.dryRun === true && memberRow(4).handle === "newbie");
+  check("you cannot erase yourself, and another sysop is refused",
+    (await erase({ handle: "SYSOP", confirm: true, confirmHandle: "SYSOP" })).json.ok === false && (await erase({ handle: "sysop", confirm: true, confirmHandle: "sysop" })).json.ok === false &&
+    (await erase({ handle: "OtherSysop", confirm: true, confirmHandle: "OtherSysop" })).json.ok === false && memberRow(1).handle === "SYSOP" && memberRow(6).handle === "OtherSysop" && memberRow(6).email === "o@example.com");
+  check("an unknown member and an already-erased account are refused", (await erase({ handle: "nobody", confirm: true, confirmHandle: "nobody" })).json.ok === false && (await erase({ handle: "deleted_5", confirm: true, confirmHandle: "deleted_5" })).json.ok === false);
+  const done = await erase({ handle: "NewBie", confirm: true, confirmHandle: " newbie " });
+  const gone = memberRow(4);
+  check("a confirmed erase anonymises the account: handle, name, email, password and level",
+    done.json.ok === true && done.json.dryRun === false && gone.handle === "deleted_4" && gone.real_name === null && gone.email === null && gone.security_level === 0 && String(gone.password_hash).startsWith("ERASED-"));
+  check("...deletes their messages and login records, but by default keeps their posts",
+    count("SELECT COUNT(*) AS n FROM private_messages") === 1 && count("SELECT COUNT(*) AS n FROM login_attempts") === 1 && count("SELECT COUNT(*) AS n FROM posts WHERE author_id = 4") === 1);
+  check("...and is logged by handle and choice only, never by name or email",
+    logs.length === eraseLogs + 1 && logs[logs.length - 1].includes("member erase NewBie") && logs[logs.length - 1].includes("deleted_4") && logs[logs.length - 1].includes("kept") && !logs[logs.length - 1].includes("example.com") && !logs[logs.length - 1].includes("New B"));
+  check("the erased account no longer appears in the member list", !(await get(B + "/api/members", auth(s))).json.members.some((m: Json) => m.handle === "newbie" || m.handle.startsWith("deleted_")));
+  const del2 = await erase({ handle: "x; DROP TABLE users; --", deletePosts: true, confirm: true, confirmHandle: "x; DROP TABLE users; --" });
+  check("with the board-posts choice ticked, their posts go too", del2.json.ok === true && count("SELECT COUNT(*) AS n FROM posts WHERE author_id = 7") === 0 && memberRow(7).handle === "deleted_7" && logs[logs.length - 1].includes("deleted") && count("SELECT COUNT(*) AS n FROM users") === 7);
 
   // ---- logging out, expiry, limits
   check("logging out needs the CSRF token", (await post(B + "/api/logout", {}, { cookie: s2.cookie })).status === 403);

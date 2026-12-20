@@ -97,6 +97,12 @@ limit (default 100 MB) does. Files arrive first in `data/incoming/` and are remo
 are added or refused. A hidden catalogue accepts uploads too. Uploading is not logged by content: the log has
 the name, the catalogue and the size.
 
+**Manage files:** pick a catalogue to list its files (newest first; name, description, size, date, uploader,
+download count). Rename and Describe use the same rules as the upload (no slash or control characters in a
+name, a required one-line description of up to 80 characters); the drop-down moves a file to another catalogue;
+Delete removes the listing and the file on disk, and cannot be undone. A file's contents and its random
+name on disk never change, and only a name of exactly that random shape is ever deleted from disk.
+
 **Members:** a list of members (A-Z, with a filter box) showing handle, security level, real name, email,
 join date and last login (UTC), with a drop-down on each row to change that member's level (0 to 8). Names and
 email addresses are shown to the sysop only, as the login privacy notice says, and are never written to the
@@ -104,6 +110,15 @@ log; the log records the handle and the old and new level. Guard-rails: you cann
 other sysops (level 9 or more) are not changed from the page, and nobody is raised to 9 from it (that stays
 a job at the server); erased accounts are not listed; the list stops at 1000 members and says so. A caller who
 is online when their level changes may keep the old level until they next log in.
+
+**Erase...** (on each member's row, except yours and other sysops') does what `npm run account-erase` does:
+the account is anonymised to `deleted_<id>` and can no longer be logged into, and their real name, email,
+addresses, private messages, login records and game records are removed or released; their board posts and
+uploaded files stay under the anonymous name unless you tick "Also delete their board posts" (uploaded files
+can then be removed under Manage files). The page first shows a PREVIEW of exactly what would change (nothing
+is changed by it), and the erase only happens when you type the member's handle; the server checks that too.
+It cannot be undone. A member who is logged in at that moment keeps their session until they disconnect. The
+log records the handle, the anonymous name and the posts choice, nothing personal.
 
 **Texts** (last section): a text box for each of the News (menu N, and the once-a-day login news), About
 this BBS (menu I) and the login disclaimer/privacy notice, plus an optional News shown *only* to callers at
@@ -114,5 +129,7 @@ changed and its size, never the words. The previous text is not kept (the nightl
 
 ## Limits of this version
 
-It manages categories, boards, catalogues, file uploads, member levels and the texts. Renaming, moving or
-deleting a file that is already uploaded, and creating or erasing accounts, are still done as before. Checks for it: `npm run admin-check` (part of `npm run check-all`).
+It manages categories, boards, catalogues, file uploads and existing files, member levels, erasing accounts
+and the texts. Accounts are created by people registering on the BBS itself (there is deliberately no page for
+setting someone's password); changing a password, giving level 9, and the add-file and account-erase tools'
+other options are still done at the server. Checks for it: `npm run admin-check` (part of `npm run check-all`).
