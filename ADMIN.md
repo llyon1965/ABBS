@@ -42,7 +42,10 @@ Every change is logged to `data/area-admin.log` with who made it and from which 
    ADMIN_ENABLE=1
    ADMIN_PORT=3200
    ADMIN_BASE_PATH=/abbsadmin
+   ADMIN_UPLOAD_MAX_MB=100
    ```
+
+   (`ADMIN_UPLOAD_MAX_MB` is the largest file the page accepts; `0` switches file upload off.)
 
    Without `ADMIN_ENABLE=1` the program refuses to start and says why.
 3. **nginx.** Add this to the site, above the catch-all `location /` that proxies to the BBS:
@@ -51,6 +54,10 @@ Every change is logged to `data/area-admin.log` with who made it and from which 
    location ^~ /abbsadmin/ {
        allow 192.168.1.0/24;      # your LAN, and nothing else
        deny all;
+       client_max_body_size 110m;  # a little above ADMIN_UPLOAD_MAX_MB (nginx's own default is 1m)
+       proxy_request_buffering off; # stream uploads straight through
+       proxy_read_timeout 600s;
+       proxy_send_timeout 600s;
        proxy_pass http://127.0.0.1:3200;
        proxy_set_header Host $host;
        proxy_set_header X-Forwarded-For $remote_addr;
@@ -81,6 +88,15 @@ Two sections, Message boards and File catalogues. Each category is a box with it
 
 Changes show to callers at once; no restart is needed.
 
+**Upload a file:** choose a catalogue, a file, the name callers will see (filled in from the file, editable)
+and a one-line description (required, 80 characters at most), then Upload; a percentage shows progress. It is
+the same code as `node dist/addFileRun.js`, so the same rules apply: the file is stored under a random name
+with no extension, nothing is added unless the whole file arrived and the disk has room (with a 64 MB margin),
+and the uploader shown is whoever is logged in. The members' 10 MB limit does not apply; the page's own
+limit (default 100 MB) does. Files arrive first in `data/incoming/` and are removed from there as soon as they
+are added or refused. A hidden catalogue accepts uploads too. Uploading is not logged by content: the log has
+the name, the catalogue and the size.
+
 **Texts** (third section): a text box for each of the News (menu N, and the once-a-day login news), About
 this BBS (menu I) and the login disclaimer/privacy notice, plus an optional News shown *only* to callers at
 one exact security level (it replaces the general News for them; remove it to go back). It warns when a line
@@ -90,5 +106,5 @@ changed and its size, never the words. The previous text is not kept (the nightl
 
 ## Limits of this version
 
-It manages categories, boards, catalogues and the texts only. Member levels and file uploads are
-still done as before. Checks for it: `npm run admin-check` (part of `npm run check-all`).
+It manages categories, boards, catalogues, file uploads and the texts. Member levels, and renaming,
+moving or deleting a file that is already uploaded, are still done as before. Checks for it: `npm run admin-check` (part of `npm run check-all`).

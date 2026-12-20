@@ -71,6 +71,7 @@ export const ADMIN_JS: string = String.raw`
   "use strict";
   var base = document.body.getAttribute("data-base");
   var csrf = "";
+  var uploadMax = 0;
   var state = null;
   var main = document.getElementById("main");
   var msg = document.getElementById("msg");
@@ -134,6 +135,7 @@ export const ADMIN_JS: string = String.raw`
         p.value = "";
         if (r.status === 200 && r.data.ok) {
           csrf = r.data.csrf;
+          uploadMax = r.data.uploadMaxBytes || 0;
           who.textContent = "Logged in as " + r.data.handle;
           say("");
           load();
@@ -304,6 +306,70 @@ export const ADMIN_JS: string = String.raw`
     return sec;
   }
 
+  // ---- upload a file into a catalogue
+  function uploadSection() {
+    var sec = el("section");
+    sec.appendChild(el("h2", "", "Upload a file"));
+    sec.appendChild(el("p", "dim", "Adds a file to a catalogue, shown as uploaded by you. Largest file: " + Math.floor(uploadMax / (1024 * 1024)) + " MB. Callers can download it at once."));
+    var catalogs = state.catalogs.areas;
+    if (catalogs.length === 0) {
+      sec.appendChild(el("p", "dim", "There is no catalogue to put a file in; add one above first."));
+      return sec;
+    }
+    var form = el("div", "adds");
+    var sel = el("select");
+    catalogs.forEach(function (c) { sel.appendChild(option(String(c.id), c.id + "  " + c.name)); });
+    var pick = el("input");
+    pick.type = "file";
+    var nm = el("input");
+    nm.type = "text"; nm.placeholder = "Name callers see (default: the file's own)"; nm.maxLength = 120; nm.size = 32;
+    var ds = el("input");
+    ds.type = "text"; ds.placeholder = "One-line description (required, up to 80)"; ds.maxLength = 80; ds.size = 44;
+    pick.addEventListener("change", function () {
+      if (pick.files && pick.files.length > 0) nm.value = pick.files[0].name;
+    });
+    var go = el("button", "", "Upload");
+    go.type = "button";
+    go.addEventListener("click", function () {
+      if (!pick.files || pick.files.length === 0) { say("Choose a file first.", true); return; }
+      var file = pick.files[0];
+      if (file.size > uploadMax) { say("That file is " + Math.ceil(file.size / (1024 * 1024)) + " MB; the limit is " + Math.floor(uploadMax / (1024 * 1024)) + " MB.", true); return; }
+      if (ds.value.trim() === "") { say("Give the file a description.", true); return; }
+      var fd = new FormData();
+      fd.append("catalog", sel.value);
+      fd.append("description", ds.value);
+      fd.append("name", nm.value);
+      fd.append("file", file);
+      var xhr = new XMLHttpRequest();
+      xhr.open("POST", base + "/api/upload");
+      xhr.setRequestHeader("X-CSRF-Token", csrf);
+      go.disabled = true;
+      xhr.upload.onprogress = function (ev) {
+        if (ev.lengthComputable) say("Uploading... " + Math.floor((ev.loaded * 100) / ev.total) + "%");
+      };
+      xhr.onerror = function () { go.disabled = false; say("The upload failed (connection problem).", true); };
+      xhr.onload = function () {
+        go.disabled = false;
+        var data = {};
+        try { data = JSON.parse(xhr.responseText); } catch (e) { data = {}; }
+        if (xhr.status === 401) { showLogin("Your session has ended. Please log in again."); return; }
+        if (xhr.status === 413) { say(data.error || "That file is too large.", true); return; }
+        if (xhr.status !== 200) { say(data.error || ("Refused (" + xhr.status + ")."), true); return; }
+        say(data.message, !data.ok);
+        if (data.ok) load();
+      };
+      say("Uploading... 0%");
+      xhr.send(fd);
+    });
+    form.appendChild(sel);
+    form.appendChild(pick);
+    form.appendChild(nm);
+    form.appendChild(ds);
+    form.appendChild(go);
+    sec.appendChild(form);
+    return sec;
+  }
+
   // ---- the sysop's texts: News, About, disclaimer, and News for one security level
   var textsBox = null;
   var texts = [];
@@ -401,6 +467,7 @@ export const ADMIN_JS: string = String.raw`
     logoutBtn.hidden = false;
     main.appendChild(section("board", "Message boards", state.boards));
     main.appendChild(section("catalog", "File catalogues", state.catalogs));
+    if (uploadMax > 0) main.appendChild(uploadSection());
     textsBox = el("section");
     main.appendChild(textsBox);
     loadTexts();
@@ -417,6 +484,7 @@ export const ADMIN_JS: string = String.raw`
     if (r.data.version) foot.textContent = "ABBS " + r.data.version;
     if (r.status === 200 && r.data.loggedIn) {
       csrf = r.data.csrf;
+      uploadMax = r.data.uploadMaxBytes || 0;
       who.textContent = "Logged in as " + r.data.handle;
       load();
     } else {

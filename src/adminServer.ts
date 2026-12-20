@@ -11,6 +11,7 @@
 //   ADMIN_ENABLE=1            required
 //   ADMIN_PORT=3200           the loopback port nginx forwards to (default 3200)
 //   ADMIN_BASE_PATH=/abbsadmin  where the page is mounted (default /abbsadmin; must not be the site root)
+//   ADMIN_UPLOAD_MAX_MB=100   the largest file the page will accept (default 100; 0 switches file upload off)
 
 import fs from "fs";
 import path from "path";
@@ -28,6 +29,11 @@ async function main(): Promise<void> {
   const port = parseInt(process.env.ADMIN_PORT ?? "3200", 10);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     console.error(`ADMIN_PORT "${process.env.ADMIN_PORT}" is not a port number.`);
+    process.exit(1);
+  }
+  const uploadMb = parseInt(process.env.ADMIN_UPLOAD_MAX_MB ?? "100", 10);
+  if (!Number.isInteger(uploadMb) || uploadMb < 0 || uploadMb > 2000) {
+    console.error(`ADMIN_UPLOAD_MAX_MB "${process.env.ADMIN_UPLOAD_MAX_MB}" must be a whole number from 0 (off) to 2000.`);
     process.exit(1);
   }
   const basePath = parseBasePath(process.env.ADMIN_BASE_PATH ?? "/abbsadmin");
@@ -64,7 +70,18 @@ async function main(): Promise<void> {
       now: () => Date.now(),
       version,
     },
-    { basePath: basePath.value }
+    {
+      basePath: basePath.value,
+      // The same uploads folder the BBS and the add-file tool use; files arrive first in data/incoming.
+      upload:
+        uploadMb === 0
+          ? undefined
+          : {
+              uploadDir: path.join(__dirname, "..", "data", "uploads"),
+              tmpDir: path.join(__dirname, "..", "data", "incoming"),
+              maxBytes: uploadMb * 1024 * 1024,
+            },
+    }
   );
 
   app.listen(port, "127.0.0.1", () => {

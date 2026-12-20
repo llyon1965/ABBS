@@ -4,7 +4,10 @@
 // what commands are accepted, that a command really changes the database (and is logged with who did it),
 // that an area holding posts is never removed, and the rules the page's own code must follow.
 
+import fs from "fs";
 import http from "http";
+import os from "os";
+import path from "path";
 import { AddressInfo } from "net";
 import Database from "better-sqlite3";
 import { AdminDeps, MAX_COMMANDS, createAdminApp, isPrivateAddress, parseCommands } from "./adminApp";
@@ -18,7 +21,7 @@ function check(n: string, ok: boolean, d = ""): void { checks++; if (!ok) { fail
 type Json = any;
 interface Res { status: number; headers: http.IncomingHttpHeaders; text: string; json: Json }
 
-function request(port: number, method: string, path: string, headers: Record<string, string>, body?: string): Promise<Res> {
+function request(port: number, method: string, path: string, headers: Record<string, string>, body?: string | Buffer): Promise<Res> {
   return new Promise((resolve, reject) => {
     const h = body !== undefined ? { ...headers, "content-length": String(Buffer.byteLength(body)) } : headers;
     const req = http.request({ host: "127.0.0.1", port, method, path, headers: h }, (res) => {
@@ -43,9 +46,12 @@ function newDb(): Database.Database {
     CREATE TABLE boards (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, read_level INTEGER NOT NULL DEFAULT 0, post_level INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, board_id INTEGER NOT NULL);
     CREATE TABLE catalogs (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, description TEXT NOT NULL DEFAULT '', read_level INTEGER NOT NULL DEFAULT 0, post_level INTEGER NOT NULL DEFAULT 0);
-    CREATE TABLE files (id INTEGER PRIMARY KEY AUTOINCREMENT, catalog_id INTEGER NOT NULL);
+    CREATE TABLE files (id INTEGER PRIMARY KEY AUTOINCREMENT, catalog_id INTEGER NOT NULL, original_filename TEXT NOT NULL DEFAULT '', stored_filename TEXT NOT NULL DEFAULT '' UNIQUE,
+      description TEXT NOT NULL DEFAULT '', uploader_id INTEGER NOT NULL DEFAULT 0, size_bytes INTEGER NOT NULL DEFAULT 0, download_count INTEGER NOT NULL DEFAULT 0, uploaded_at TEXT NOT NULL DEFAULT (datetime('now')));
+    CREATE TABLE users (id INTEGER PRIMARY KEY, handle TEXT UNIQUE NOT NULL COLLATE NOCASE, security_level INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE system_texts (key TEXT PRIMARY KEY, body TEXT NOT NULL);
   `);
+  db.prepare("INSERT INTO users (id, handle, security_level) VALUES (1, 'SYSOP', 9)").run();
   db.prepare("INSERT INTO system_texts (key, body) VALUES ('news', 'Old news'), ('about', 'About text'), ('disclaimer', 'Disclaimer text')").run();
   db.prepare("INSERT INTO boards (name) VALUES ('General')").run();
   db.prepare("INSERT INTO boards (name) VALUES ('<img src=x onerror=alert(1)>')").run(); // id 2, will hold a post
@@ -107,7 +113,10 @@ const USERS: Record<string, { id: number; handle: string; security_level: number
     now: () => clock.t,
     version: "9.9.9",
   };
-  const app = createAdminApp(deps, { basePath: "/abbsadmin" });
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "abbs-admin-check-"));
+  const uploadDir = path.join(work, "uploads");
+  const tmpDir = path.join(work, "incoming");
+  const app = createAdminApp(deps, { basePath: "/abbsadmin", upload: { uploadDir, tmpDir, maxBytes: 2000 } });
   const server = http.createServer(app);
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
   const port = (server.address() as AddressInfo).port;
@@ -293,6 +302,68 @@ const USERS: Record<string, { id: number; handle: string; security_level: number
   check("a per-level News can be removed, and removing it again is harmless", (await trm("news_3")).json.ok === true && bodyOf("news_3") === undefined && (await trm("news_3")).json.message.includes("nothing to remove"));
   check("removing a made-up key is refused", (await trm("x")).json.ok === false && (await trm(5)).status === 400);
 
+  // ---- file upload
+  check("the page's script knows the upload address", ADMIN_JS.includes("/api/upload") && ADMIN_JS.includes("FormData"));
+  check("the login and session answers say how large a file may be", s.res.json.uploadMaxBytes === 2000 && (await get(B + "/api/session", auth(s))).json.uploadMaxBytes === 2000);
+  const mp = (fields: Record<string, string>, file?: { field?: string; filename: string; data: Buffer }) => {
+    const b = "----abbscheck" + Math.random().toString(16).slice(2);
+    const parts: Buffer[] = [];
+    for (const [k, v] of Object.entries(fields)) parts.push(Buffer.from(`--${b}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`));
+    if (file) {
+      parts.push(Buffer.from(`--${b}\r\nContent-Disposition: form-data; name="${file.field ?? "file"}"; filename="${file.filename}"\r\nContent-Type: application/octet-stream\r\n\r\n`));
+      parts.push(file.data, Buffer.from("\r\n"));
+    }
+    parts.push(Buffer.from(`--${b}--\r\n`));
+    return { body: Buffer.concat(parts), type: `multipart/form-data; boundary=${b}` };
+  };
+  const upl = (m: { body: Buffer; type: string }, extra: Record<string, string> = {}) =>
+    request(port, "POST", B + "/api/upload", { "x-forwarded-for": LAN, "content-type": m.type, ...auth(s), ...extra }, m.body);
+  const fileCount = (): number => (db.prepare("SELECT COUNT(*) AS n FROM files").get() as { n: number }).n;
+  const leftovers = (): number => (fs.existsSync(tmpDir) ? fs.readdirSync(tmpDir).length : 0);
+  const stored = (): string[] => (fs.existsSync(uploadDir) ? fs.readdirSync(uploadDir) : []);
+  const data = Buffer.from([0, 1, 2, 255, 254, 13, 10, 65, 66]);
+  const good = (): { body: Buffer; type: string } => mp({ catalog: "1", description: "A test", name: "My Game.prg" }, { filename: "ignored.bin", data });
+
+  check("an upload with no login is refused before the file is read", (await request(port, "POST", B + "/api/upload", { "x-forwarded-for": LAN, "content-type": good().type }, good().body)).status === 401);
+  check("an upload with no CSRF token, from another site, or not as a form is refused",
+    (await upl(good(), { "x-csrf-token": "" })).status === 403 && (await upl(good(), { origin: "http://evil.example" })).status === 403 &&
+    (await upl(good(), { "x-csrf-token": "x".repeat(s.csrf.length) })).status === 403 && (await upl(good(), { "content-type": "application/json" })).status === 415 &&
+    fileCount() === 0 && stored().length === 0 && leftovers() === 0);
+
+  const ok1 = await upl(good());
+  const row = db.prepare("SELECT * FROM files WHERE id = 1").get() as { original_filename: string; description: string; uploader_id: number; catalog_id: number; size_bytes: number; stored_filename: string } | undefined;
+  check("an upload is added to the catalogue, with the name, description and size, credited to the person logged in",
+    ok1.status === 200 && ok1.json.ok === true && fileCount() === 1 && row?.original_filename === "My Game.prg" && row.description === "A test" && row.uploader_id === 1 && row.catalog_id === 1 && row.size_bytes === 9);
+  check("...stored on disk under 32 random hex characters with no extension, byte for byte, and nothing left in the arrival folder",
+    !!row && /^[0-9a-f]{32}$/.test(row.stored_filename) && stored().length === 1 && stored()[0] === row.stored_filename && fs.readFileSync(path.join(uploadDir, row.stored_filename)).equals(data) && leftovers() === 0);
+  check("...and logged with who, from where, and the file name", logs.some((l) => l.includes("web:SYSOP@" + LAN) && l.includes("upload") && l.includes("My Game.prg")));
+  const ok2 = await upl(mp({ catalog: "Files", description: "By name", name: "" }, { filename: "fallback.bin", data }));
+  check("with no name given, the file's own name is used; the catalogue can be given by name",
+    ok2.json.ok === true && (db.prepare("SELECT original_filename FROM files WHERE id = 2").get() as { original_filename: string }).original_filename === "fallback.bin");
+  const stCount = await get(B + "/api/state", auth(s));
+  check("the catalogue list shows the new file count", stCount.json.catalogs.areas[0].count === 2);
+
+  const filesBefore = fileCount();
+  const big = await upl(mp({ catalog: "1", description: "Too big", name: "big.bin" }, { filename: "big.bin", data: Buffer.alloc(5000, 65) }));
+  check("a file over the limit is refused (413) and nothing is kept", big.status === 413 && fileCount() === filesBefore && stored().length === filesBefore && leftovers() === 0);
+  const refusals: Array<[string, { body: Buffer; type: string }]> = [
+    ["unknown catalogue", mp({ catalog: "99", description: "d", name: "a.bin" }, { filename: "a.bin", data })],
+    ["empty description", mp({ catalog: "1", description: "  ", name: "a.bin" }, { filename: "a.bin", data })],
+    ["description over 80", mp({ catalog: "1", description: "d".repeat(81), name: "a.bin" }, { filename: "a.bin", data })],
+    ["slash in the name", mp({ catalog: "1", description: "d", name: "a/b.bin" }, { filename: "a.bin", data })],
+    ["dot-dot name", mp({ catalog: "1", description: "d", name: ".." }, { filename: "a.bin", data })],
+    ["empty file", mp({ catalog: "1", description: "d", name: "a.bin" }, { filename: "a.bin", data: Buffer.alloc(0) })],
+  ];
+  for (const [why, m] of refusals) {
+    const r = await upl(m);
+    check(`refused with a reason, and nothing kept: ${why}`, r.status === 200 && r.json.ok === false && typeof r.json.message === "string" && fileCount() === filesBefore && stored().length === filesBefore && leftovers() === 0, `status ${r.status}`);
+  }
+  const nofile = await upl(mp({ catalog: "1", description: "d" }));
+  const wrongField = await upl(mp({ catalog: "1", description: "d" }, { field: "other", filename: "a.bin", data }));
+  check("no file, or a file under another field name, is a bad request", nofile.status === 400 && wrongField.status === 400 && fileCount() === filesBefore && leftovers() === 0);
+  check("the same checks apply when the catalogue is hidden from callers (the sysop can still add to it)",
+    (await cmd(s, [["catalog", "hide", "1"]])).json.ok === true && (await upl(good())).json.ok === true && (await cmd(s, [["catalog", "show", "1"]])).json.ok === true && fileCount() === filesBefore + 1);
+
   // ---- logging out, expiry, limits
   check("logging out needs the CSRF token", (await post(B + "/api/logout", {}, { cookie: s2.cookie })).status === 403);
   const out = await post(B + "/api/logout", {}, auth(s2));
@@ -325,6 +396,7 @@ const USERS: Record<string, { id: number; handle: string; security_level: number
   check("the minimum level can be raised (a level-9 sysop is then refused)", sres.status === 401);
   strictServer.close();
   server.close();
+  fs.rmSync(work, { recursive: true, force: true });
 
   console.log(`\n${checks} checks, ${failures} failed.`);
   if (failures > 0) process.exitCode = 1; else console.log("All admin-page checks passed.");

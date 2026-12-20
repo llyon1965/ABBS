@@ -22,6 +22,8 @@
 
 import crypto from "crypto";
 import express, { NextFunction, Request, Response } from "express";
+import fs from "fs";
+import multer from "multer";
 import net from "net";
 import type Database from "better-sqlite3";
 import { areaOverview, runAreaCommand } from "./areas";
@@ -29,6 +31,7 @@ import { areaLogLine, quoteArgs } from "./areaLog";
 import { canonicalIp, resolveClientIp } from "./clientIp";
 import { LIMITS } from "./limits";
 import { listTexts, removeText, saveText } from "./texts";
+import { addLocalFile } from "./addFile";
 import { ADMIN_CSS, ADMIN_JS, adminHtml } from "./adminUi";
 
 export const SESSION_COOKIE = "abbs_admin";
@@ -67,6 +70,9 @@ export interface AdminOptions {
   idleMs?: number;
   /** A session ends this long after login whatever it does (default 8 hours). */
   maxAgeMs?: number;
+  /** Switches on file upload: where the BBS keeps its files, a folder (NOT inside it) for files arriving, and the
+   *  largest file in bytes. Without it there is no upload. */
+  upload?: { uploadDir: string; tmpDir: string; maxBytes: number };
 }
 
 /** Is this one of the private address ranges a LAN uses (or this machine)? */
@@ -244,7 +250,7 @@ export function createAdminApp(deps: AdminDeps, options: AdminOptions): express.
       res.json({ loggedIn: false, version: deps.version });
       return;
     }
-    res.json({ loggedIn: true, handle: s.session.handle, csrf: s.session.csrf, version: deps.version });
+    res.json({ loggedIn: true, handle: s.session.handle, csrf: s.session.csrf, version: deps.version, uploadMaxBytes: options.upload?.maxBytes ?? 0 });
   });
 
   // ---- login
@@ -283,7 +289,7 @@ export function createAdminApp(deps: AdminDeps, options: AdminOptions): express.
     sessions.set(token, session);
     res.setHeader("Set-Cookie", `${SESSION_COOKIE}=${token}; ${cookieFlags(req)}; Max-Age=${Math.floor(maxAgeMs / 1000)}`);
     deps.writeLog(areaLogLine(new Date(now), `web:${user.handle}@${ip}`, "login", "logged in to the admin page"));
-    res.json({ ok: true, handle: user.handle, csrf: session.csrf });
+    res.json({ ok: true, handle: user.handle, csrf: session.csrf, uploadMaxBytes: options.upload?.maxBytes ?? 0 });
   });
 
   // ---- logout
@@ -353,6 +359,91 @@ export function createAdminApp(deps: AdminDeps, options: AdminOptions): express.
       : `Done (${changedCount} change${changedCount === 1 ? "" : "s"}).`;
     res.json({ ok: !failed, message, results });
   });
+
+  // ---- file upload: a file goes to a temporary place, then addLocalFile (the same code as the add-file tool)
+  // copies it in under a random name, adds its database row, and removes the temporary file.
+  if (options.upload) {
+    const up = options.upload;
+    const receiver = multer({
+      storage: multer.diskStorage({
+        destination: (_req, _file, cb) => {
+          try {
+            fs.mkdirSync(up.tmpDir, { recursive: true });
+            cb(null, up.tmpDir);
+          } catch (err) {
+            cb(err as Error, up.tmpDir);
+          }
+        },
+        filename: (_req, _file, cb) => cb(null, randomToken(16) + ".tmp"),
+      }),
+      limits: { fileSize: up.maxBytes, files: 1, fields: 6, fieldSize: 2048, fieldNameSize: 40, parts: 10 },
+    });
+    // Everything that can be checked WITHOUT reading the file is checked first, so a stranger or a forged page
+    // cannot make the server accept a large body.
+    router.post("/api/upload", (req, res, next) => {
+      if (!sameOrigin(req)) {
+        refuse(res, 403, "Refused (the request did not come from this page).");
+        return;
+      }
+      if (!req.is("multipart/form-data")) {
+        refuse(res, 415, "Refused (a form upload only).");
+        return;
+      }
+      const s = sessionFor(req);
+      if (!s) {
+        refuse(res, 401, "Not logged in.");
+        return;
+      }
+      if (!csrfOk(req, s.session)) {
+        refuse(res, 403, "Refused (missing or wrong token).");
+        return;
+      }
+      res.locals.session = s.session;
+      next();
+    }, (req, res) => {
+      receiver.single("file")(req, res, (err: unknown) => {
+        const tmp = req.file?.path;
+        const discard = (): void => {
+          if (tmp) fs.rmSync(tmp, { force: true });
+        };
+        if (err) {
+          discard();
+          const code = (err as { code?: string }).code;
+          if (code === "LIMIT_FILE_SIZE") {
+            refuse(res, 413, `That file is larger than the ${Math.floor(up.maxBytes / (1024 * 1024))} MB limit.`);
+          } else {
+            refuse(res, 400, "That upload could not be read.");
+          }
+          return;
+        }
+        if (!req.file) {
+          refuse(res, 400, "Choose a file.");
+          return;
+        }
+        const fields = req.body as { catalog?: unknown; description?: unknown; name?: unknown };
+        const text = (v: unknown): string => (typeof v === "string" ? v : "");
+        const session: AdminSession = res.locals.session;
+        const name = text(fields.name).trim() !== "" ? text(fields.name) : req.file.originalname;
+        const result = addLocalFile(deps.db, up.uploadDir, {
+          source: req.file.path,
+          catalog: text(fields.catalog),
+          description: text(fields.description),
+          uploader: session.handle,
+          name,
+          move: true,
+          dryRun: false,
+        });
+        discard(); // a no-op once the file has been moved in
+        if (!result.ok) {
+          res.json({ ok: false, message: result.reason });
+          return;
+        }
+        const message = `Added "${result.originalName}" (${result.sizeBytes} bytes) to ${result.catalogName} as file #${result.id}.` + (result.warning ? ` ${result.warning}` : "");
+        deps.writeLog(areaLogLine(new Date(deps.now()), `web:${session.handle}@${res.locals.ip}`, `upload ${JSON.stringify(result.originalName)} to catalog ${text(fields.catalog)}`, message));
+        res.json({ ok: true, message, id: result.id });
+      });
+    });
+  }
 
   // ---- the sysop's texts (News, About, disclaimer, per-level News)
   router.get("/api/texts", (req, res) => {
