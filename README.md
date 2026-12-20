@@ -5,7 +5,7 @@ Nick Smith. It runs as a Node.js server with a terminal in the web page, and kee
 original: 80-column text screens in the C128's colours, message boards, file areas, private messages
 and 47 games.
 
-Version 1.4.0. Written in TypeScript (Node 22, Express, ws, SQLite via better-sqlite3); the terminal is
+Version 1.4.1. Written in TypeScript (Node 22, Express, ws, SQLite via better-sqlite3); the terminal is
 xterm.js, served from the same server.
 
 ## What it has
