@@ -123,7 +123,9 @@ type SessionMode =
 // db.ts (isLoginBlocked).
 const MAX_LOGIN_ATTEMPTS = 3;
 const HANDLE_PATTERN = /^[A-Za-z0-9_]{3,16}$/;
-const MIN_PASSWORD_LENGTH = 4;
+// Applies to choosing or changing a password only. Logging in never checks length, so an existing shorter
+// password keeps working until its owner changes it. (Raised from 4 to 8 after the Dec 2026 security test.)
+const MIN_PASSWORD_LENGTH = 8;
 // Deliberately loose - this catches obvious typos ("foo", "foo@bar"), not
 // real deliverability. No email is ever actually sent by this app (no
 // SMTP is configured) - the field is stored for the sysop's reference,

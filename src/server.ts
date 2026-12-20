@@ -191,6 +191,14 @@ app.get(`${BASE_PATH}/ul/:token`, (req, res) => {
 });
 
 app.post(`${BASE_PATH}/ul/:token`, (req, res) => {
+  // Check the link BEFORE reading the body: otherwise anyone, with no login, could make the server write up to
+  // the size limit to disk for every request with a made-up link. 'Connection: close' stops Node reading the
+  // rest of the refused body. (The check after the upload is kept: the link may die while the file arrives.)
+  if (!peekUploadToken(req.params.token)) {
+    res.setHeader("Connection", "close");
+    res.status(410).type("text/plain").send("This upload link is invalid or has expired.");
+    return;
+  }
   upload.single("file")(req, res, (err) => {
     if (err) {
       const message =
